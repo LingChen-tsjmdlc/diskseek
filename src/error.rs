@@ -1,5 +1,6 @@
 use crate::json::Json;
 
+#[derive(Debug)]
 pub struct AppError {
     pub code: &'static str,
     pub message: String,

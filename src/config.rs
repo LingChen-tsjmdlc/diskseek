@@ -2,22 +2,29 @@ use crate::error::{AppError, Result};
 use std::fs;
 use std::path::Path;
 
+#[derive(Clone)]
 pub struct Config {
     pub roots: Vec<String>,
     pub excludes: Vec<String>,
     pub snapshot_path: String,
     pub socket_path: String,
     pub service_record_path: String,
+    pub state_dir: String,
     pub reconcile_interval_secs: u64,
+    pub poll_interval_secs: u64,
     pub low_priority: bool,
     pub quick_check_on_start: bool,
     pub index_extra_fields: bool,
     pub macos_file_events: bool,
+    pub native_collector: bool,
+    pub mft_first: bool,
+    pub request_elevation: bool,
     pub default_limit: usize,
     pub case_sensitive: bool,
     pub progress: bool,
     pub max_batch: usize,
     pub config_path: String,
+    pub config_source: String,
     pub overridden: Vec<String>,
 }
 
@@ -26,19 +33,25 @@ impl Default for Config {
         Self {
             roots: Vec::new(),
             excludes: vec!["**/.git/**".into(), "**/node_modules/**".into()],
-            snapshot_path: "index.snap".into(),
-            socket_path: "diskseek.sock".into(),
-            service_record_path: "changes.log".into(),
+            snapshot_path: "~/.diskseek/index/index.snap".into(),
+            socket_path: "~/.diskseek/diskseek.sock".into(),
+            service_record_path: "~/.diskseek/changes.log".into(),
+            state_dir: "~/.diskseek/state".into(),
             reconcile_interval_secs: 300,
+            poll_interval_secs: 2,
             low_priority: true,
             quick_check_on_start: true,
             index_extra_fields: false,
             macos_file_events: false,
+            native_collector: true,
+            mft_first: true,
+            request_elevation: true,
             default_limit: 100,
             case_sensitive: false,
             progress: false,
             max_batch: 1000,
-            config_path: "diskseek.toml".into(),
+            config_path: "~/.diskseek/config.toml".into(),
+            config_source: "default".into(),
             overridden: Vec::new(),
         }
     }
@@ -165,12 +178,18 @@ fn apply_toml(cfg: &mut Config, text: &str) -> Result<()> {
             ("paths.snapshot", Val::Str(x)) => cfg.snapshot_path = x,
             ("paths.socket", Val::Str(x)) => cfg.socket_path = x,
             ("paths.service_record", Val::Str(x)) => cfg.service_record_path = x,
+            ("paths.state", Val::Str(x)) => cfg.state_dir = x,
             ("freshness.reconcile_interval_secs", Val::Int(n)) =>
                 cfg.reconcile_interval_secs = positive(n, line_no, &key)?,
+            ("freshness.poll_interval_secs", Val::Int(n)) =>
+                cfg.poll_interval_secs = positive(n, line_no, &key)?,
             ("freshness.low_priority", Val::Bool(x)) => cfg.low_priority = x,
             ("freshness.quick_check_on_start", Val::Bool(x)) => cfg.quick_check_on_start = x,
             ("collection.index_extra_fields", Val::Bool(x)) => cfg.index_extra_fields = x,
             ("collection.macos_file_events", Val::Bool(x)) => cfg.macos_file_events = x,
+            ("collection.native_collector", Val::Bool(x)) => cfg.native_collector = x,
+            ("collection.mft_first", Val::Bool(x)) => cfg.mft_first = x,
+            ("collection.request_elevation", Val::Bool(x)) => cfg.request_elevation = x,
             ("output.default_limit", Val::Int(n)) =>
                 cfg.default_limit = positive(n, line_no, &key)? as usize,
             ("output.case_sensitive", Val::Bool(x)) => cfg.case_sensitive = x,
@@ -185,16 +204,31 @@ fn apply_toml(cfg: &mut Config, text: &str) -> Result<()> {
 
 pub fn load(path: Option<&str>) -> Result<Config> {
     let mut cfg = Config::default();
-    let p = path.unwrap_or("diskseek.toml").to_string();
-    cfg.config_path = p.clone();
-    if !Path::new(&p).exists() {
-        if path.is_some() {
-            return Err(AppError::new("CONFIG_INVALID", format!("配置文件不存在：{}", p)));
-        }
-        return Ok(cfg);
+    let default_path = crate::data::config_path()?;
+    let p = path.unwrap_or(&default_path).to_string();
+    // 默认配置不存在时自动建目录并写一份；显式 --config 指向的文件不存在则报错，不猜。
+    if path.is_none() {
+        crate::data::ensure()?;
     }
-    let text = fs::read_to_string(&p)
-        .map_err(|e| AppError::new("CONFIG_INVALID", format!("读不了 {}：{}", p, e)))?;
-    apply_toml(&mut cfg, &text)?;
+    cfg.config_path = crate::data::expand(&p)?;
+    if !Path::new(&cfg.config_path).exists() {
+        if path.is_some() {
+            return Err(AppError::new(
+                "CONFIG_INVALID", format!("配置文件不存在：{}", cfg.config_path)));
+        }
+    } else {
+        let text = fs::read_to_string(&cfg.config_path)
+            .map_err(|e| AppError::new("CONFIG_INVALID", format!("读不了 {}：{}", cfg.config_path, e)))?;
+        apply_toml(&mut cfg, &text)?;
+        cfg.config_source = "file".into();
+    }
+    cfg.snapshot_path = crate::data::expand(&cfg.snapshot_path)?;
+    cfg.socket_path = crate::data::expand(&cfg.socket_path)?;
+    cfg.service_record_path = crate::data::expand(&cfg.service_record_path)?;
+    cfg.state_dir = crate::data::expand(&cfg.state_dir)?;
+    crate::data::ensure_parent(&cfg.snapshot_path)?;
+    crate::data::ensure_parent(&cfg.service_record_path)?;
+    crate::data::ensure_parent(&cfg.socket_path)?;
+    crate::data::ensure_state_dir(&cfg.state_dir)?;
     Ok(cfg)
 }

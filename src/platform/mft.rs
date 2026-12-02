@@ -1,0 +1,322 @@
+use crate::error::{AppError, Result};
+use crate::index::{Entry, Index};
+use crate::reconcile::glob_match;
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+type Handle = *mut c_void;
+
+const GENERIC_READ: u32 = 0x80000000;
+const FILE_SHARE_ALL: u32 = 0x00000007;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+const FILE_READ_ATTRIBUTES: u32 = 0x00000080;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+const FSCTL_QUERY_USN_JOURNAL: u32 = 0x000900f4;
+const FSCTL_ENUM_USN_DATA: u32 = 0x000900b3;
+const FILETIME_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+
+unsafe extern "system" {
+    fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
+        disp: u32, flags: u32, template: Handle) -> Handle;
+    fn DeviceIoControl(h: Handle, code: u32, input: *mut c_void, in_len: u32,
+        output: *mut c_void, out_len: u32, returned: *mut u32,
+        overlapped: *mut c_void) -> i32;
+    fn GetVolumeInformationW(root: *const u16, vol_name: *mut u16, vol_len: u32,
+        serial: *mut u32, max_component: *mut u32, flags: *mut u32,
+        fs_name: *mut u16, fs_len: u32) -> i32;
+    fn GetFileInformationByHandle(h: Handle, info: *mut c_void) -> i32;
+    fn CloseHandle(h: Handle) -> i32;
+    fn GetLastError() -> u32;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+
+fn volume_of(root: &str) -> Option<String> {
+    let p = root.replace('/', "\\");
+    let c: Vec<char> = p.chars().collect();
+    if c.len() >= 2 && c[1] == ':' {
+        return Some(c[0].to_ascii_uppercase().to_string());
+    }
+    None
+}
+
+fn normalize_root(root: &str) -> String {
+    let p = root.replace('\\', "/");
+    if p.len() >= 2 && p.as_bytes()[1] == b':' {
+        let mut chars = p.chars();
+        let drive = chars.next().unwrap().to_ascii_uppercase();
+        let rest: String = chars.collect();
+        return format!("{}{}", drive, rest.trim_end_matches('/'));
+    }
+    p.trim_end_matches('/').to_string()
+}
+
+fn open_volume(letter: &str) -> Result<Handle> {
+    let name = wide(&format!("\\\\.\\{}:", letter));
+    let h = unsafe {
+        CreateFileW(name.as_ptr(), GENERIC_READ, FILE_SHARE_ALL,
+            std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if h as isize == -1 {
+        return Err(AppError::new(
+            "PERMISSION_DENIED",
+            format!("打不开 {} 卷，需要管理员权限", letter),
+        ));
+    }
+    Ok(h)
+}
+
+fn is_ntfs(letter: &str) -> bool {
+    let root = wide(&format!("{}:\\", letter));
+    let mut fs_name = vec![0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(root.as_ptr(), std::ptr::null_mut(), 0,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+            fs_name.as_mut_ptr(), fs_name.len() as u32)
+    };
+    if ok == 0 { return false; }
+    let end = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+    String::from_utf16_lossy(&fs_name[..end]).eq_ignore_ascii_case("NTFS")
+}
+
+fn ioctl(h: Handle, code: u32, input: &mut [u8], out: &mut [u8], eof_is_end: bool)
+    -> Result<usize>
+{
+    let mut ret: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(h, code,
+            if input.is_empty() { std::ptr::null_mut() } else { input.as_mut_ptr() as *mut c_void },
+            input.len() as u32, out.as_mut_ptr() as *mut c_void, out.len() as u32,
+            &mut ret, std::ptr::null_mut())
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        // 38 = 到达主文件表末尾，是正常结束，不是失败
+        if eof_is_end && err == 38 { return Ok(0); }
+        return Err(AppError::new(
+            "PERMISSION_DENIED",
+            format!("读主文件表失败，系统错误 {}", err),
+        ));
+    }
+    Ok(ret as usize)
+}
+
+#[derive(Clone)]
+struct MftNode {
+    parent: u64,
+    name: String,
+    is_dir: bool,
+}
+
+// 顺序读一遍总表，只建「编号 → 节点」与「父编号 → 子编号」两张表，不逐条拼路径。
+fn read_mft(h: Handle) -> Result<(HashMap<u64, MftNode>, HashMap<u64, Vec<u64>>)> {
+    let mut journal = vec![0u8; 56];
+    ioctl(h, FSCTL_QUERY_USN_JOURNAL, &mut [], &mut journal, false)?;
+    let high_usn = i64::from_le_bytes(journal[16..24].try_into().unwrap());
+    let mut map: HashMap<u64, MftNode> = HashMap::new();
+    let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut start: u64 = 0;
+    let mut buf = vec![0u8; 512 * 1024];
+    loop {
+        let mut input = Vec::with_capacity(28);
+        input.extend_from_slice(&start.to_le_bytes());
+        input.extend_from_slice(&0i64.to_le_bytes());
+        input.extend_from_slice(&high_usn.to_le_bytes());
+        input.extend_from_slice(&2u16.to_le_bytes());
+        input.extend_from_slice(&2u16.to_le_bytes());
+        let n = ioctl(h, FSCTL_ENUM_USN_DATA, &mut input, &mut buf, true)?;
+        if n <= 8 { break; }
+        let next = u64_at(&buf, 0);
+        let mut off = 8usize;
+        while off + 60 <= n {
+            let len = u32_at(&buf, off) as usize;
+            if len < 60 || off + len > n { break; }
+            let frn = u64_at(&buf, off + 8);
+            let parent = u64_at(&buf, off + 16);
+            let attrs = u32_at(&buf, off + 52);
+            let name_len = u16_at(&buf, off + 56) as usize;
+            let name_off = u16_at(&buf, off + 58) as usize;
+            if name_off + name_len <= len {
+                let units: Vec<u16> = buf[off + name_off..off + name_off + name_len]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                map.insert(frn, MftNode {
+                    parent,
+                    name: String::from_utf16_lossy(&units),
+                    is_dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+                });
+                children.entry(parent).or_default().push(frn);
+            }
+            off += len;
+        }
+        if next == 0 || next == start { break; }
+        start = next;
+    }
+    Ok((map, children))
+}
+
+fn full_path(frn: u64, map: &HashMap<u64, MftNode>, letter: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = frn;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..256 {
+        let node = match map.get(&cur) {
+            Some(n) => n,
+            None => break,
+        };
+        if !seen.insert(cur) { break; }
+        if node.name != "." && !node.name.is_empty() && !node.name.starts_with('$') {
+            parts.push(node.name.clone());
+        }
+        if node.parent == cur || node.parent == 0 { break; }
+        if !map.contains_key(&node.parent) { break; }
+        cur = node.parent;
+    }
+    if parts.is_empty() { return None; }
+    parts.reverse();
+    Some(format!("{}:/{}", letter, parts.join("/")))
+}
+
+fn filetime_to_unix(ft: u64) -> i64 {
+    ((ft as i64) - FILETIME_EPOCH_DIFF) / 10_000_000
+}
+
+fn stat_path(path: &str, is_dir: bool) -> Option<(u64, i64)> {
+    let wide_path = wide(&path.replace('/', "\\"));
+    let flags = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+    let h = unsafe {
+        CreateFileW(wide_path.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
+            std::ptr::null_mut(), OPEN_EXISTING, flags, std::ptr::null_mut())
+    };
+    if h as isize == -1 { return None; }
+    let mut info = vec![0u8; 56];
+    let ok = unsafe { GetFileInformationByHandle(h, info.as_mut_ptr() as *mut c_void) };
+    unsafe { CloseHandle(h); }
+    if ok == 0 { return None; }
+    let mtime = filetime_to_unix(u64_at(&info, 20));
+    let size = ((u32_at(&info, 32) as u64) << 32) | u32_at(&info, 36) as u64;
+    Some((size, mtime))
+}
+
+// 按名字反查根目录的编号；只对同名候选拼父链，不遍历整卷。
+fn find_root_frn(map: &HashMap<u64, MftNode>, letter: &str, root: &str) -> Option<u64> {
+    let last = root.rsplit('/').next().unwrap_or(root);
+    for (frn, node) in map {
+        if node.name.eq_ignore_ascii_case(last) {
+            if let Some(p) = full_path(*frn, map, letter) {
+                if p.eq_ignore_ascii_case(root) {
+                    return Some(*frn);
+                }
+            }
+        }
+    }
+    None
+}
+
+// 顺序读磁盘自己那张总表建索引，然后只展开目标根目录下的子树。
+pub fn scan(roots: &[String], excludes: &[String]) -> Result<Index> {
+    if roots.is_empty() {
+        return Err(AppError::new("INVALID_ARGUMENT", "没给要索引的根目录"));
+    }
+    let mut by_volume: HashMap<String, Vec<String>> = HashMap::new();
+    for r in roots {
+        let letter = volume_of(r).ok_or_else(|| {
+            AppError::new("INVALID_ARGUMENT", format!("认不出根目录的盘符：{}", r))
+        })?;
+        by_volume.entry(letter).or_default().push(normalize_root(r));
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut skipped: u64 = 0;
+    for (letter, normalized) in by_volume {
+        if !is_ntfs(&letter) {
+            return Err(AppError::new(
+                "PERMISSION_DENIED",
+                format!("{} 卷不是新技术文件系统，主文件表走不了", letter),
+            ));
+        }
+        let h = open_volume(&letter)?;
+        let (map, children) = match read_mft(h) {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { CloseHandle(h); }
+                return Err(e);
+            }
+        };
+        unsafe { CloseHandle(h); }
+        for root in &normalized {
+            let root_frn = find_root_frn(&map, &letter, root).ok_or_else(|| {
+                AppError::new(
+                    "PERMISSION_DENIED",
+                    format!("主文件表里找不到根目录 {}，退回遍历式采集", root),
+                )
+            })?;
+            let root_mtime = stat_path(root, true).map(|(_, t)| t).unwrap_or(0);
+            let mut stack: Vec<(u64, String, i64)> = vec![(root_frn, root.clone(), root_mtime)];
+            while let Some((frn, parent_path, parent_mtime)) = stack.pop() {
+                let kids = match children.get(&frn) {
+                    Some(k) => k,
+                    None => continue,
+                };
+                for &child in kids {
+                    let node = match map.get(&child) {
+                        Some(n) => n,
+                        None => continue,
+                    };
+                    if node.name.is_empty() || node.name == "." || node.name.starts_with('$') {
+                        continue;
+                    }
+                    let path = format!("{}/{}", parent_path, node.name);
+                    if excludes.iter().any(|p| glob_match(p, &path)) { continue; }
+                    let ext = if node.is_dir {
+                        String::new()
+                    } else {
+                        match node.name.rfind('.') {
+                            Some(i) if i > 0 => node.name[i + 1..].to_string(),
+                            _ => String::new(),
+                        }
+                    };
+                    let (size, mtime) = match stat_path(&path, node.is_dir) {
+                        Some(v) => v,
+                        None => { skipped += 1; continue; }
+                    };
+                    entries.push(Entry {
+                        path: path.clone(),
+                        name: node.name.clone(),
+                        dir: parent_path.clone(),
+                        is_dir: node.is_dir,
+                        ext,
+                        size,
+                        mtime,
+                        parent_mtime,
+                    });
+                    if node.is_dir {
+                        stack.push((child, path, mtime));
+                    }
+                }
+            }
+        }
+    }
+    let mut index = Index { entries };
+    index.sort();
+    if skipped > 0 {
+        eprintln!("主文件表：{} 条路径取不到属性，按既定规则过滤", skipped);
+    }
+    Ok(index)
+}
+

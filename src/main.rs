@@ -1,14 +1,23 @@
+mod changes;
+mod collector;
 mod config;
+mod data;
 mod error;
+mod event;
 mod index;
+mod ipc;
 mod json;
+mod platform;
 mod reconcile;
+mod regex;
+mod serve;
 
 use error::{AppError, Result};
 use json::Json;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process;
+use std::time::Instant;
 
 struct Args {
     values: HashMap<String, Vec<String>>,
@@ -20,7 +29,7 @@ fn parse_args(parts: &[String]) -> Result<Args> {
         "config", "root", "out", "snapshot", "socket", "exclude",
         "text", "limit", "cursor", "from-snapshot",
     ];
-    let known_flags = ["case-sensitive", "regex"];
+    let known_flags = ["case-sensitive", "regex", "no-elevate", "elevated"];
     let mut values: HashMap<String, Vec<String>> = HashMap::new();
     let mut flags = Vec::new();
     let mut i = 0;
@@ -53,62 +62,87 @@ fn overridden_json(cfg: &config::Config) -> Json {
     Json::A(cfg.overridden.iter().map(|x| Json::S(x.clone())).collect())
 }
 
-fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
+fn apply_common(cfg: &mut config::Config, args: &Args) {
     if let Some(v) = args.values.get("root") {
         cfg.roots = v.clone();
         cfg.overridden.push("scope.roots".into());
-    }
-    if let Some(v) = args.values.get("out") {
-        cfg.snapshot_path = v[0].clone();
-        cfg.overridden.push("paths.snapshot".into());
     }
     if let Some(v) = args.values.get("exclude") {
         cfg.excludes = v.clone();
         cfg.overridden.push("scope.excludes".into());
     }
+    if let Some(v) = args.values.get("socket") {
+        cfg.socket_path = v[0].clone();
+        cfg.overridden.push("paths.socket".into());
+    }
+    if let Some(v) = args.values.get("snapshot") {
+        cfg.snapshot_path = v[0].clone();
+        cfg.overridden.push("paths.snapshot".into());
+    }
+    if let Some(v) = args.values.get("out") {
+        cfg.snapshot_path = v[0].clone();
+        cfg.overridden.push("paths.snapshot".into());
+    }
+}
+
+fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
+    apply_common(cfg, args);
     if cfg.roots.is_empty() {
         return Err(AppError::new("INVALID_ARGUMENT", "build 要用 --root 指定要索引的目录"));
     }
     if cfg.progress {
         eprintln!("开始遍历 {} 个根目录", cfg.roots.len());
     }
-    let index = reconcile::walk(&cfg.roots, &cfg.excludes)?;
+    let (index, degraded) = reconcile::full_scan(
+        &cfg.roots, &cfg.excludes, cfg.mft_first)?;
+    if let Some(reason) = &degraded {
+        eprintln!("首次扫描降级到遍历目录树：{}", reason);
+    }
     let count = index.entries.len();
     index::snapshot::save(Path::new(&cfg.snapshot_path), &index)?;
+    if !cfg.service_record_path.is_empty() {
+        let seq = changes::last_seq(&cfg.service_record_path);
+        let _ = changes::write_watermark(&cfg.state_dir, seq);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(usn) = platform::usn::current_usn(&cfg.roots) {
+            let _ = platform::usn::write_cursor(&cfg.state_dir, usn);
+        }
+    }
     Ok(response(vec![
         ("ok", Json::B(true)),
         ("v", Json::U(1)),
         ("fresh", Json::B(true)),
         ("file_count", Json::U(count as u64)),
         ("config_path", Json::S(cfg.config_path.clone())),
+        ("config_source", Json::S(cfg.config_source.clone())),
         ("overridden", overridden_json(cfg)),
     ]))
 }
 
-fn search(cfg: &mut config::Config, args: &Args) -> Result<String> {
-    if args.flags.iter().any(|f| f == "regex") {
-        return Err(AppError::new("FEATURE_NOT_READY", "正则模式这一版还没接上"));
-    }
-    let text = args.values.get("text").and_then(|v| v.first())
-        .ok_or_else(|| AppError::new("INVALID_ARGUMENT", "search 要用 --text 给关键词"))?
-        .clone();
-    let base = match args.values.get("from-snapshot").and_then(|v| v.first()) {
-        Some(p) => p.clone(),
-        None => {
-            return Err(AppError::new(
-                "FEATURE_NOT_READY",
-                "常驻服务这一版还没接上；要查旧清单请显式写 --from-snapshot",
-            ));
-        }
+fn local_search(cfg: &config::Config, base: &str, text: &str,
+                limit: Option<usize>, cursor: Option<&str>, case_sensitive: bool,
+                regex_mode: bool) -> Result<String> {
+    let (index, snapshot_at) = index::snapshot::load(Path::new(base))?;
+    let cap = limit.unwrap_or(cfg.default_limit);
+    let pattern = if case_sensitive { text.to_string() } else { text.to_lowercase() };
+    let compiled = if regex_mode {
+        Some(regex::compile(&pattern)
+            .map_err(|e| AppError::new("INVALID_ARGUMENT", e))?)
+    } else {
+        None
     };
-    let (index, snapshot_at) = index::snapshot::load(Path::new(&base))?;
-    let limit = args.values.get("limit")
-        .and_then(|v| v.first())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(cfg.default_limit);
-    let case_sensitive = args.flags.iter().any(|f| f == "case-sensitive") || cfg.case_sensitive;
-    let cursor = args.values.get("cursor").and_then(|v| v.first()).map(|s| s.as_str());
-    let (total, page, next) = index.search(&text, case_sensitive, limit, cursor, cfg.max_batch);
+    let (total, page, next) = if let Some(re) = &compiled {
+        if case_sensitive {
+            index.search(index::Index::regex_matcher(re), cap, cursor, cfg.max_batch)
+        } else {
+            index.search(|n: &str| re.is_match(&n.to_lowercase()), cap, cursor, cfg.max_batch)
+        }
+    } else {
+        index.search(crate::index::Index::literal_matcher(text, case_sensitive),
+            cap, cursor, cfg.max_batch)
+    };
     let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e)).collect();
     let mut fields = vec![
         ("ok".to_string(), Json::B(true)),
@@ -124,22 +158,114 @@ fn search(cfg: &mut config::Config, args: &Args) -> Result<String> {
     Ok(Json::O(fields).text())
 }
 
+fn search(cfg: &mut config::Config, args: &Args) -> Result<String> {
+    if let Some(v) = args.values.get("socket") {
+        cfg.socket_path = v[0].clone();
+        cfg.overridden.push("paths.socket".into());
+    }
+    let text = args.values.get("text").and_then(|v| v.first())
+        .ok_or_else(|| AppError::new("INVALID_ARGUMENT", "search 要用 --text 给关键词"))?
+        .clone();
+    let limit = args.values.get("limit")
+        .and_then(|v| v.first())
+        .and_then(|s| s.parse::<usize>().ok());
+    let cursor = args.values.get("cursor").and_then(|v| v.first()).map(|s| s.as_str());
+    let case_sensitive = args.flags.iter().any(|f| f == "case-sensitive") || cfg.case_sensitive;
+    let regex_mode = args.flags.iter().any(|f| f == "regex");
+
+    if let Some(base) = args.values.get("from-snapshot").and_then(|v| v.first()) {
+        return local_search(cfg, base, &text, limit, cursor, case_sensitive, regex_mode);
+    }
+    serve::remote_search(cfg, &text, limit, cursor, case_sensitive, regex_mode)
+}
+
+fn bench(cfg: &mut config::Config, args: &Args) -> Result<String> {
+    apply_common(cfg, args);
+    if cfg.roots.is_empty() {
+        return Err(AppError::new("INVALID_ARGUMENT", "bench 要用 --root 指定要测的目录"));
+    }
+    let t0 = Instant::now();
+    let index = reconcile::walk(&cfg.roots, &cfg.excludes)?;
+    let walk_us = t0.elapsed().as_micros() as u64;
+    let t1 = Instant::now();
+    let dirs = collector::dir_mtimes(&cfg.roots, &cfg.excludes)
+        .map_err(|e| AppError::new("INTERNAL", e))?;
+    let dir_mtimes_us = t1.elapsed().as_micros() as u64;
+    Ok(response(vec![
+        ("ok", Json::B(true)),
+        ("v", Json::U(1)),
+        ("dir_count", Json::U(dirs.len() as u64)),
+        ("file_count", Json::U(index.entries.len() as u64)),
+        ("walk_us", Json::U(walk_us)),
+        ("dir_mtimes_us", Json::U(dir_mtimes_us)),
+        ("excluded", Json::A(cfg.excludes.iter().map(|x| Json::S(x.clone())).collect())),
+        ("roots", Json::A(cfg.roots.iter().map(|x| Json::S(x.clone())).collect())),
+    ]))
+}
+
+fn daemon(cfg: &config::Config) -> Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut collector = platform::create(cfg)?;
+        loop {
+            let events = collector.poll()?;
+            if !events.is_empty() {
+                let records: Vec<changes::Change> = events.iter()
+                    .flat_map(changes::from_event)
+                    .collect();
+                changes::append(&cfg.service_record_path, &records)?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cfg;
+        Err(AppError::new(
+            "FEATURE_NOT_READY",
+            "攒变化的常驻服务只在 Linux 上提供",
+        ))
+    }
+}
+
 fn run() -> Result<String> {
     let raw: Vec<String> = std::env::args().collect();
     let action = raw.get(1)
-        .ok_or_else(|| AppError::new("INVALID_ARGUMENT", "要给出动作：build / serve / search"))?
+        .ok_or_else(|| AppError::new(
+            "INVALID_ARGUMENT", "要给出动作：build / serve / search / status / rescan / shutdown / bench / daemon"))?
         .clone();
     let args = parse_args(&raw[2..])?;
     let mut cfg = config::load(
         args.values.get("config").and_then(|v| v.first()).map(|s| s.as_str())
     )?;
+    #[cfg(windows)]
+    {
+        let skip = args.flags.iter().any(|f| f == "no-elevate" || f == "elevated")
+            || !cfg.request_elevation;
+        platform::elevation::ensure(skip);
+    }
     match action.as_str() {
         "build" => build(&mut cfg, &args),
         "search" => search(&mut cfg, &args),
-        "serve" => Err(AppError::new(
-            "FEATURE_NOT_READY",
-            "常驻模式与本地通道这一版还没接上",
-        )),
+        "serve" => {
+            apply_common(&mut cfg, &args);
+            serve::start(cfg)
+        }
+        "status" | "rescan" | "shutdown" => {
+            if let Some(v) = args.values.get("socket") {
+                cfg.socket_path = v[0].clone();
+            }
+            match action.as_str() {
+                "status" => serve::remote_status(&cfg),
+                "rescan" => serve::remote_rescan(&cfg),
+                _ => serve::remote_shutdown(&cfg),
+            }
+        }
+        "bench" => bench(&mut cfg, &args),
+        "daemon" => {
+            apply_common(&mut cfg, &args);
+            daemon(&cfg)
+        }
         _ => Err(AppError::new("INVALID_ARGUMENT", format!("不认识的动作：{}", action))),
     }
 }
