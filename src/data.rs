@@ -33,7 +33,7 @@ request_elevation = true
 [output]
 default_limit = 100
 case_sensitive = false
-progress = false
+progress = true
 max_batch = 1000
 ";
 

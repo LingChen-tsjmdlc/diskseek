@@ -24,6 +24,8 @@ unsafe extern "system" {
         completion: *mut c_void) -> i32;
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
+    fn GetCurrentThread() -> Handle;
+    fn SetThreadPriority(h: Handle, priority: i32) -> i32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -173,4 +175,12 @@ pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
     }
     drop(tx);
     Ok(Box::new(WindowsCollector { rx, reason }))
+}
+
+// THREAD_PRIORITY_BELOW_NORMAL = -1；后台线程用它让出 CPU 给前台查询。
+pub fn lower_priority() {
+    unsafe {
+        let h = GetCurrentThread();
+        SetThreadPriority(h, -1);
+    }
 }

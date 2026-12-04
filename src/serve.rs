@@ -27,6 +27,8 @@ pub struct Shared {
     pub degraded: Arc<RwLock<Option<String>>>,
     pub index_source: Arc<RwLock<String>>,
     pub need_rescan: Arc<AtomicBool>,
+    pub progress: Arc<crate::progress::Progress>,
+    pub degraded_volumes: Arc<RwLock<Vec<String>>>,
 }
 
 fn now() -> i64 {
@@ -80,22 +82,29 @@ fn do_reconcile(s: &Shared) {
     }
     // 记下对账开始时的流水位置，扫描要几分钟，期间的变化全靠这段补回来。
     let seq_before = if record_path.is_empty() { 0 } else { changes::last_seq(&record_path) };
-    match reconcile::full_scan(&roots, &excludes,
-        s.cfg.read().map(|c| c.mft_first).unwrap_or(true)) {
-        Ok((mut idx, degraded)) => {
+    let outcome = reconcile::full_scan(&roots, &excludes,
+        s.cfg.read().map(|c| c.mft_first).unwrap_or(true), Some(&s.progress));
+    match outcome {
+        Ok(out) => {
+            let mut idx = out.index;
             // 把对账期间新写进流水的事件补进新索引，再换表。
             let replayed_to = replay_into(&mut idx, &record_path, seq_before, &excludes, &roots);
             if let Ok(mut g) = s.index_source.write() {
-                *g = if degraded.is_some() {
+                *g = if out.degraded_reason.is_some() {
                     "遍历目录树（降级）".into()
                 } else {
                     "主文件表（顺序读总表）".into()
                 };
             }
-            if let Some(reason) = degraded {
+            if let Ok(mut g) = s.degraded_volumes.write() {
+                *g = out.degraded_volumes;
+            }
+            if let Some(reason) = out.degraded_reason {
                 if let Ok(mut g) = s.degraded.write() {
                     *g = Some(format!("全量对账退化到遍历目录树：{}", reason));
                 }
+            } else if let Ok(mut g) = s.degraded.write() {
+                *g = None;
             }
             if let Ok(mut cur) = s.index.write() {
                 *cur = idx;
@@ -112,10 +121,13 @@ fn do_reconcile(s: &Shared) {
             }
             s.fresh.store(true, Ordering::Relaxed);
             s.last_reconcile.store(now(), Ordering::Relaxed);
+            s.progress.add(crate::progress::WEIGHT_SAVE);
+            s.progress.finish();
             set_state(s, "ready");
         }
         Err(_) => {
             s.fresh.store(false, Ordering::Relaxed);
+            s.progress.set_stage("失败");
             set_state(s, "failed");
         }
     }
@@ -130,6 +142,9 @@ fn wait_secs(s: &Shared, n: u64) -> bool {
 }
 
 fn reconcile_loop(s: Shared) {
+    if s.cfg.read().map(|c| c.low_priority).unwrap_or(false) {
+        platform::lower_background_priority();
+    }
     loop {
         if s.stop.load(Ordering::Relaxed) { return; }
         do_reconcile(&s);
@@ -211,6 +226,9 @@ fn record_events(s: &Shared, events: &[FsEvent]) {
 }
 
 fn collect_loop(s: Shared, roots: Vec<String>, excludes: Vec<String>, native: bool) {
+    if s.cfg.read().map(|c| c.low_priority).unwrap_or(false) {
+        platform::lower_background_priority();
+    }
     // 只有要用快检兜底时才预热它；原生采集器可用时不做首次全盘目录遍历，
     // 否则上百万条规模下要几分钟才建得起来，这段时间里新文件事件全丢。
     let mut fallback = Collector::new(roots, excludes);
@@ -338,14 +356,21 @@ fn search_reply(req: &Json, id: Option<i64>, s: &Shared) -> String {
     if text.is_empty() {
         return err_reply(id, "INVALID_ARGUMENT", "text 不能为空");
     }
+    // 第一份索引还没建好时不给半份清单，明确回错误码。
+    let building = s.state.read().map(|g| g.as_str() == "building").unwrap_or(false);
+    let empty = s.index.read().map(|i| i.entries.is_empty()).unwrap_or(true);
+    if building && empty && !s.fresh.load(Ordering::Relaxed) {
+        return err_reply(id, "INDEX_BUILDING", "索引还在建，稍后再查");
+    }
     let regex_mode = req.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (limit, case_sensitive, max_batch) = match s.cfg.read() {
+    let (limit, case_sensitive, max_batch, extra_fields) = match s.cfg.read() {
         Ok(c) => (
             req.get("limit").and_then(|v| v.as_i64())
                 .map(|n| n.max(0) as usize).unwrap_or(c.default_limit),
             req.get("case_sensitive").and_then(|v| v.as_bool())
                 .unwrap_or(c.case_sensitive),
             c.max_batch,
+            c.index_extra_fields,
         ),
         Err(_) => return err_reply(id, "INTERNAL", "配置读不了"),
     };
@@ -373,7 +398,7 @@ fn search_reply(req: &Json, id: Option<i64>, s: &Shared) -> String {
                 idx.search(Index::literal_matcher(text, case_sensitive),
                     limit, cursor, max_batch)
             };
-            let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e)).collect();
+            let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e, extra_fields)).collect();
             (total, items, next)
         }
         Err(_) => return err_reply(id, "INTERNAL", "索引读不了"),
@@ -420,6 +445,49 @@ mod reconcile_tests {
         let _ = std::fs::remove_file(&record);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn test_shared(state: &str, fresh: bool, entries: Vec<Entry>) -> Shared {
+        Shared {
+            index: Arc::new(RwLock::new(Index { entries })),
+            cfg: Arc::new(RwLock::new(Config::default())),
+            fresh: Arc::new(AtomicBool::new(fresh)),
+            state: Arc::new(RwLock::new(state.into())),
+            last_reconcile: Arc::new(AtomicI64::new(0)),
+            stop: Arc::new(AtomicBool::new(false)),
+            collector_mode: Arc::new(RwLock::new("测试中".into())),
+            degraded: Arc::new(RwLock::new(None)),
+            index_source: Arc::new(RwLock::new("主文件表（顺序读总表）".into())),
+            need_rescan: Arc::new(AtomicBool::new(false)),
+            progress: crate::progress::Progress::new(),
+            degraded_volumes: Arc::new(RwLock::new(vec!["D:".into()])),
+        }
+    }
+
+    #[test]
+    fn index_building_is_reported_while_first_index_is_empty() {
+        let s = test_shared("building", false, Vec::new());
+        let reply = json::parse(&search_reply(&json::parse(r#"{"op":"search","text":"x"}"#).unwrap(),
+            None, &s)).unwrap();
+        assert_eq!(reply.get("error").and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str()), Some("INDEX_BUILDING"));
+        let ready = test_shared("ready", true, vec![entry("/d/a.txt")]);
+        let ok = json::parse(&search_reply(&json::parse(r#"{"op":"search","text":"a"}"#).unwrap(),
+            None, &ready)).unwrap();
+        assert_eq!(ok.get("ok").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn progress_and_degraded_volumes_are_real_in_status() {
+        let s = test_shared("ready", false, Vec::new());
+        s.progress.start("展开目录树");
+        s.progress.add(3742);
+        let reply = json::parse(&status_reply(None, &s)).unwrap();
+        assert_eq!(reply.get("reconcile_progress").and_then(|v| v.as_f64()), Some(37.42));
+        assert_eq!(reply.get("progress_stage").and_then(|v| v.as_str()), Some("展开目录树"));
+        assert_eq!(reply.get("progress_active").and_then(|v| v.as_bool()), Some(true));
+        let vols = reply.get("degraded_volumes").unwrap();
+        match vols { Json::A(items) => assert_eq!(items.len(), 1), _ => panic!("应是数组") }
+    }
 }
 
 fn status_reply(id: Option<i64>, s: &Shared) -> String {
@@ -451,7 +519,10 @@ fn status_reply(id: Option<i64>, s: &Shared) -> String {
         ("file_count", Json::U(file_count)),
         ("fresh", Json::B(s.fresh.load(Ordering::Relaxed))),
         ("last_reconcile_at", Json::I(s.last_reconcile.load(Ordering::Relaxed))),
-        ("reconcile_progress", Json::U(if s.fresh.load(Ordering::Relaxed) { 100 } else { 0 })),
+        ("reconcile_progress", Json::F(s.progress.percent())),
+        ("progress_stage", Json::S(s.progress.stage())),
+        ("progress_active", Json::B(s.progress.active())),
+        ("progress_elapsed_secs", Json::U(s.progress.elapsed_secs())),
         ("poll_interval_secs", Json::U(poll_interval)),
         ("elevated", Json::B(elevated)),
         ("index_source", Json::S(s.index_source.read().map(|g| g.clone())
@@ -461,7 +532,9 @@ fn status_reply(id: Option<i64>, s: &Shared) -> String {
         ("config_path", Json::S(config_path)),
         ("config_source", Json::S(config_source)),
         ("overridden", overridden),
-        ("degraded_volumes", Json::A(Vec::new())),
+        ("degraded_volumes", Json::A(s.degraded_volumes.read()
+            .map(|g| g.iter().map(|v| Json::S(v.clone())).collect())
+            .unwrap_or_default())),
         ("snapshot_format_version", Json::U(1)),
     ])
 }
@@ -553,8 +626,18 @@ pub fn start(cfg: Config) -> Result<String> {
     if applied {
         let _ = changes::apply(&mut initial, &records, &cfg.excludes)?;
     }
+    let mut quick_checked = false;
+    if cfg.quick_check_on_start {
+        // 只重列每个根目录这一层（不递归），启动时就能补上根目录里的新文件。
+        for root in &cfg.roots {
+            if let Ok(fresh) = reconcile::list_dir(root, &cfg.excludes) {
+                initial.replace_dir(root, fresh);
+                quick_checked = true;
+            }
+        }
+    }
     // 快照 + 增量重放完成就算追平磁盘现状；后台全量对账只做校验，不阻塞查询。
-    let caught_up = snapshot_at.is_some() || applied;
+    let caught_up = snapshot_at.is_some() || applied || quick_checked;
     let shared = Shared {
         index: Arc::new(RwLock::new(initial)),
         cfg: Arc::new(RwLock::new(cfg.clone())),
@@ -566,6 +649,8 @@ pub fn start(cfg: Config) -> Result<String> {
         degraded: Arc::new(RwLock::new(startup_note)),
         index_source: Arc::new(RwLock::new("快照 + 增量重放".into())),
         need_rescan: Arc::new(AtomicBool::new(false)),
+        progress: crate::progress::Progress::new(),
+        degraded_volumes: Arc::new(RwLock::new(Vec::new())),
     };
     let bg = shared.clone();
     thread::spawn(move || reconcile_loop(bg));

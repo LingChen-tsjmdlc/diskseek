@@ -48,7 +48,7 @@ impl Default for Config {
             request_elevation: true,
             default_limit: 100,
             case_sensitive: false,
-            progress: false,
+            progress: true,
             max_batch: 1000,
             config_path: "~/.diskseek/config.toml".into(),
             config_source: "default".into(),

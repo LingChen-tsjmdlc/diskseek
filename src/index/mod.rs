@@ -117,8 +117,8 @@ impl Index {
     }
 }
 
-pub fn entry_json(e: &Entry) -> Json {
-    Json::O(vec![
+pub fn entry_json(e: &Entry, extra_fields: bool) -> Json {
+    let mut fields = vec![
         ("path".into(), Json::S(e.path.clone())),
         ("name".into(), Json::S(e.name.clone())),
         ("dir".into(), Json::S(e.dir.clone())),
@@ -126,7 +126,12 @@ pub fn entry_json(e: &Entry) -> Json {
         ("ext".into(), Json::S(e.ext.clone())),
         ("size".into(), Json::U(e.size)),
         ("mtime".into(), Json::I(e.mtime)),
-    ])
+    ];
+    // 七个必备字段不变；打开 index_extra_fields 才多带一项。
+    if extra_fields {
+        fields.push(("parent_mtime".into(), Json::I(e.parent_mtime)));
+    }
+    Json::O(fields)
 }
 
 #[cfg(test)]

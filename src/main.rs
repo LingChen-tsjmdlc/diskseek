@@ -8,6 +8,7 @@ mod index;
 mod ipc;
 mod json;
 mod platform;
+mod progress;
 mod reconcile;
 mod regex;
 mod serve;
@@ -90,16 +91,43 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
     if cfg.roots.is_empty() {
         return Err(AppError::new("INVALID_ARGUMENT", "build 要用 --root 指定要索引的目录"));
     }
-    if cfg.progress {
-        eprintln!("开始遍历 {} 个根目录", cfg.roots.len());
-    }
-    let (index, degraded) = reconcile::full_scan(
-        &cfg.roots, &cfg.excludes, cfg.mft_first)?;
-    if let Some(reason) = &degraded {
+    let prog = progress::Progress::new();
+    // 首次扫盘把进度打印到标准错误，不混进标准输出的结果里。
+    let reporter = if cfg.progress {
+        let p = prog.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut last = String::new();
+            while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                let line = format!("{:.2}% {}", p.percent(), p.stage());
+                if line != last {
+                    eprintln!("扫描进度 {}", line);
+                    last = line;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            eprintln!("扫描进度 {:.2}% {}", p.percent(), p.stage());
+        });
+        Some((handle, stop))
+    } else {
+        None
+    };
+    let outcome = reconcile::full_scan(
+        &cfg.roots, &cfg.excludes, cfg.mft_first, Some(&prog));
+    if let Some(reason) = &outcome.as_ref().ok().and_then(|o| o.degraded_reason.as_ref()) {
         eprintln!("首次扫描降级到遍历目录树：{}", reason);
     }
+    let index = outcome?.index;
     let count = index.entries.len();
     index::snapshot::save(Path::new(&cfg.snapshot_path), &index)?;
+    prog.add(progress::WEIGHT_SAVE);
+    prog.finish();
+    // 写完快照、进度到 100.00% 之后才停打印线程，末尾一定有完整的一行。
+    if let Some((handle, stop)) = reporter {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+    }
     if !cfg.service_record_path.is_empty() {
         let seq = changes::last_seq(&cfg.service_record_path);
         let _ = changes::write_watermark(&cfg.state_dir, seq);
@@ -143,7 +171,7 @@ fn local_search(cfg: &config::Config, base: &str, text: &str,
         index.search(crate::index::Index::literal_matcher(text, case_sensitive),
             cap, cursor, cfg.max_batch)
     };
-    let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e)).collect();
+    let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e, cfg.index_extra_fields)).collect();
     let mut fields = vec![
         ("ok".to_string(), Json::B(true)),
         ("v".to_string(), Json::U(1)),
@@ -185,7 +213,7 @@ fn bench(cfg: &mut config::Config, args: &Args) -> Result<String> {
         return Err(AppError::new("INVALID_ARGUMENT", "bench 要用 --root 指定要测的目录"));
     }
     let t0 = Instant::now();
-    let index = reconcile::walk(&cfg.roots, &cfg.excludes)?;
+    let index = reconcile::walk(&cfg.roots, &cfg.excludes, None)?;
     let walk_us = t0.elapsed().as_micros() as u64;
     let t1 = Instant::now();
     let dirs = collector::dir_mtimes(&cfg.roots, &cfg.excludes)

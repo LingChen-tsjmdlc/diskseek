@@ -26,6 +26,15 @@ pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
     windows::create(cfg)
 }
 
+// 后台线程降优先级，别让全量对账抢前台查询的 CPU。非 Windows 暂不生效。
+#[cfg(windows)]
+pub fn lower_background_priority() {
+    windows::lower_priority();
+}
+
+#[cfg(not(windows))]
+pub fn lower_background_priority() {}
+
 #[cfg(target_os = "macos")]
 pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
     macos::create(cfg)

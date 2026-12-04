@@ -2,6 +2,8 @@ pub enum Json {
     S(String),
     U(u64),
     I(i64),
+    // 百分比用这个：输出固定两位小数，不丢精度也不写成字符串。
+    F(f64),
     B(bool),
     Null,
     A(Vec<Json>),
@@ -14,6 +16,7 @@ impl Json {
             Json::S(v) => quote(v),
             Json::U(v) => v.to_string(),
             Json::I(v) => v.to_string(),
+            Json::F(v) => format!("{:.2}", v),
             Json::B(v) => if *v { "true".into() } else { "false".into() },
             Json::Null => "null".into(),
             Json::A(items) => {
@@ -50,6 +53,16 @@ impl Json {
 
     pub fn as_bool(&self) -> Option<bool> {
         match self { Json::B(b) => Some(*b), _ => None }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::F(v) => Some(*v),
+            Json::I(n) => Some(*n as f64),
+            Json::U(n) => Some(*n as f64),
+            _ => None,
+        }
     }
 }
 
@@ -158,12 +171,16 @@ impl<'a> Parser<'a> {
     fn number(&mut self) -> std::result::Result<Json, String> {
         let start = self.i;
         while self.i < self.b.len()
-            && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+')
+            && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.')
         {
             self.i += 1;
         }
         let raw = std::str::from_utf8(&self.b[start..self.i])
             .map_err(|_| "数字不是有效 UTF-8")?;
+        if raw.contains('.') {
+            return raw.parse::<f64>().map(Json::F)
+                .map_err(|_| "不支持的数字写法".into());
+        }
         if let Ok(n) = raw.parse::<i64>() {
             return Ok(Json::I(n));
         }
@@ -233,5 +250,24 @@ impl<'a> Parser<'a> {
             b'-' | b'0'..=b'9' => self.number(),
             _ => Err("不认识的 JSON 值".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_keeps_two_decimals() {
+        assert_eq!(Json::F(37.42).text(), "37.42");
+        assert_eq!(Json::F(100.0).text(), "100.00");
+        assert_eq!(Json::F(0.0).text(), "0.00");
+    }
+
+    #[test]
+    fn float_roundtrip() {
+        let parsed = parse("37.42").unwrap();
+        assert_eq!(parsed.as_f64(), Some(37.42));
+        assert_eq!(parse(&Json::F(62.5).text()).unwrap().as_f64(), Some(62.5));
     }
 }

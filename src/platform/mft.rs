@@ -1,5 +1,6 @@
 use crate::error::{AppError, Result};
 use crate::index::{Entry, Index};
+use crate::progress::{self, Progress};
 use crate::reconcile::glob_match;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -10,10 +11,13 @@ const GENERIC_READ: u32 = 0x80000000;
 const FILE_SHARE_ALL: u32 = 0x00000007;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+const ERROR_CANT_ACCESS_FILE: u32 = 1920;
 const FILE_READ_ATTRIBUTES: u32 = 0x00000080;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
 const FSCTL_QUERY_USN_JOURNAL: u32 = 0x000900f4;
 const FSCTL_ENUM_USN_DATA: u32 = 0x000900b3;
+const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x00090064;
 const FILETIME_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
 
 unsafe extern "system" {
@@ -123,8 +127,23 @@ struct MftNode {
     is_dir: bool,
 }
 
+// 从卷数据里读主文件表有效长度和每条记录字节数，算出真实记录总数做进度分母。
+fn mft_record_count(h: Handle) -> u64 {
+    let mut buf = vec![0u8; 128];
+    let n = match ioctl(h, FSCTL_GET_NTFS_VOLUME_DATA, &mut [], &mut buf, false) {
+        Ok(n) => n,
+        Err(_) => return 0,
+    };
+    if n < 64 { return 0; }
+    let valid = i64::from_le_bytes(buf[56..64].try_into().unwrap()) as u64;
+    let per = u32::from_le_bytes(buf[48..52].try_into().unwrap()) as u64;
+    if per == 0 { 0 } else { (valid / per).max(1) }
+}
+
 // 顺序读一遍总表，只建「编号 → 节点」与「父编号 → 子编号」两张表，不逐条拼路径。
-fn read_mft(h: Handle) -> Result<(HashMap<u64, MftNode>, HashMap<u64, Vec<u64>>)> {
+fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
+    -> Result<(HashMap<u64, MftNode>, HashMap<u64, Vec<u64>>)>
+{
     let mut journal = vec![0u8; 56];
     ioctl(h, FSCTL_QUERY_USN_JOURNAL, &mut [], &mut journal, false)?;
     let high_usn = i64::from_le_bytes(journal[16..24].try_into().unwrap());
@@ -132,6 +151,8 @@ fn read_mft(h: Handle) -> Result<(HashMap<u64, MftNode>, HashMap<u64, Vec<u64>>)
     let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut start: u64 = 0;
     let mut buf = vec![0u8; 512 * 1024];
+    let total_records = mft_record_count(h);
+    let mut seen: u64 = 0;
     loop {
         let mut input = Vec::with_capacity(28);
         input.extend_from_slice(&start.to_le_bytes());
@@ -163,10 +184,20 @@ fn read_mft(h: Handle) -> Result<(HashMap<u64, MftNode>, HashMap<u64, Vec<u64>>)
                 });
                 children.entry(parent).or_default().push(frn);
             }
+            seen += 1;
             off += len;
+        }
+        if let Some(p) = progress {
+            // 分母拿不到时这一段就不报百分比，不编一个假的。
+            if total_records > 0 {
+                p.set_points(base + progress::scaled(seen, total_records, weight));
+            }
         }
         if next == 0 || next == start { break; }
         start = next;
+    }
+    if let Some(p) = progress {
+        p.set_points(base + weight);
     }
     Ok((map, children))
 }
@@ -197,21 +228,56 @@ fn filetime_to_unix(ft: u64) -> i64 {
     ((ft as i64) - FILETIME_EPOCH_DIFF) / 10_000_000
 }
 
-fn stat_path(path: &str, is_dir: bool) -> Option<(u64, i64)> {
-    let wide_path = wide(&path.replace('/', "\\"));
-    let flags = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+// 路径达到 248 字符时加 \\?\ 前缀，绕开系统默认 260 字符的路径长度上限。
+fn win_path(path: &str) -> String {
+    let p = path.replace('/', "\\");
+    if p.len() >= 248 && !p.starts_with("\\\\?\\") {
+        format!("\\\\?\\{}", p)
+    } else {
+        p
+    }
+}
+
+// 取路径的大小与修改时间；失败时返回系统错误码，供末尾按原因分组统计。
+// 遇到 1920（特殊重解析点，如应用别名、套接字文件）时，改成打开链接本身再取一次。
+fn stat_path(path: &str, is_dir: bool) -> std::result::Result<(u64, i64), u32> {
+    match stat_with_flags(path, is_dir, 0) {
+        Err(ERROR_CANT_ACCESS_FILE) => stat_with_flags(path, is_dir, FILE_FLAG_OPEN_REPARSE_POINT),
+        other => other,
+    }
+}
+
+fn stat_with_flags(path: &str, is_dir: bool, extra: u32) -> std::result::Result<(u64, i64), u32> {
+    let wide_path = wide(&win_path(path));
+    let flags = extra | if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
     let h = unsafe {
         CreateFileW(wide_path.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
             std::ptr::null_mut(), OPEN_EXISTING, flags, std::ptr::null_mut())
     };
-    if h as isize == -1 { return None; }
+    if h as isize == -1 { return Err(unsafe { GetLastError() }); }
     let mut info = vec![0u8; 56];
     let ok = unsafe { GetFileInformationByHandle(h, info.as_mut_ptr() as *mut c_void) };
+    let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
     unsafe { CloseHandle(h); }
-    if ok == 0 { return None; }
+    if ok == 0 { return Err(err); }
     let mtime = filetime_to_unix(u64_at(&info, 20));
     let size = ((u32_at(&info, 32) as u64) << 32) | u32_at(&info, 36) as u64;
-    Some((size, mtime))
+    Ok((size, mtime))
+}
+
+// 常见错误码的白话说明；认不出的只显示数字。
+fn describe_error(code: u32) -> &'static str {
+    match code {
+        2 => "文件不存在（扫描期间被删或改名）",
+        3 => "路径不存在",
+        5 => "拒绝访问（权限不足）",
+        32 => "被其他程序独占打开",
+        123 => "文件名或路径格式不合法",
+        206 => "路径过长",
+        1920 => "无法访问（云盘占位文件或特殊链接）",
+        1921 => "无法解析名称（符号链接/挂载点）",
+        _ => "其他",
+    }
 }
 
 // 按名字反查根目录的编号；只对同名候选拼父链，不遍历整卷。
@@ -230,7 +296,9 @@ fn find_root_frn(map: &HashMap<u64, MftNode>, letter: &str, root: &str) -> Optio
 }
 
 // 顺序读磁盘自己那张总表建索引，然后只展开目标根目录下的子树。
-pub fn scan(roots: &[String], excludes: &[String]) -> Result<Index> {
+pub fn scan(roots: &[String], excludes: &[String], progress: Option<&Progress>)
+    -> Result<Index>
+{
     if roots.is_empty() {
         return Err(AppError::new("INVALID_ARGUMENT", "没给要索引的根目录"));
     }
@@ -243,6 +311,12 @@ pub fn scan(roots: &[String], excludes: &[String]) -> Result<Index> {
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut skipped: u64 = 0;
+    // 错误码 -> (数量, 最多 3 条样本路径)
+    let mut skip_reasons: HashMap<u32, (u64, Vec<String>)> = HashMap::new();
+    let volume_count = by_volume.len().max(1) as u64;
+    let read_weight = progress::WEIGHT_READ_MFT / volume_count;
+    let expand_weight = progress::WEIGHT_EXPAND / volume_count;
+    let mut volume_index: u64 = 0;
     for (letter, normalized) in by_volume {
         if !is_ntfs(&letter) {
             return Err(AppError::new(
@@ -251,7 +325,10 @@ pub fn scan(roots: &[String], excludes: &[String]) -> Result<Index> {
             ));
         }
         let h = open_volume(&letter)?;
-        let (map, children) = match read_mft(h) {
+        if let Some(p) = progress {
+            p.set_stage(&format!("读 {} 卷的磁盘总表", letter));
+        }
+        let (map, children) = match read_mft(h, progress, volume_index * read_weight, read_weight) {
             Ok(m) => m,
             Err(e) => {
                 unsafe { CloseHandle(h); }
@@ -259,6 +336,18 @@ pub fn scan(roots: &[String], excludes: &[String]) -> Result<Index> {
             }
         };
         unsafe { CloseHandle(h); }
+        // 先纯遍历数一遍子树节点，得到真实分母，再逐条取属性时按比例报进度。
+        let mut target_total: u64 = 0;
+        for root in &normalized {
+            if let Some(frn) = find_root_frn(&map, &letter, root) {
+                target_total += count_subtree(&map, &children, frn, root, excludes);
+            }
+        }
+        let mut target_done: u64 = 0;
+        let expand_base = progress::WEIGHT_READ_MFT + volume_index * expand_weight;
+        if let Some(p) = progress {
+            p.set_stage(&format!("展开 {} 卷的目录树", letter));
+        }
         for root in &normalized {
             let root_frn = find_root_frn(&map, &letter, root).ok_or_else(|| {
                 AppError::new(
@@ -291,9 +380,20 @@ pub fn scan(roots: &[String], excludes: &[String]) -> Result<Index> {
                             _ => String::new(),
                         }
                     };
+                    target_done += 1;
+                    if let Some(p) = progress {
+                        p.set_points(expand_base
+                            + progress::scaled(target_done, target_total, expand_weight));
+                    }
                     let (size, mtime) = match stat_path(&path, node.is_dir) {
-                        Some(v) => v,
-                        None => { skipped += 1; continue; }
+                        Ok(v) => v,
+                        Err(code) => {
+                            skipped += 1;
+                            let slot = skip_reasons.entry(code).or_insert((0, Vec::new()));
+                            slot.0 += 1;
+                            if slot.1.len() < 3 { slot.1.push(path.clone()); }
+                            continue;
+                        }
                     };
                     entries.push(Entry {
                         path: path.clone(),
@@ -311,12 +411,55 @@ pub fn scan(roots: &[String], excludes: &[String]) -> Result<Index> {
                 }
             }
         }
+        volume_index += 1;
     }
     let mut index = Index { entries };
     index.sort();
     if skipped > 0 {
         eprintln!("主文件表：{} 条路径取不到属性，按既定规则过滤", skipped);
+        let mut reasons: Vec<_> = skip_reasons.iter().collect();
+        reasons.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        for (code, (count, samples)) in reasons {
+            eprintln!("  错误码 {}（{}）：{} 条", code, describe_error(*code), count);
+            for s in samples {
+                eprintln!("    样本 {}", s);
+            }
+        }
+    }
+    if let Some(p) = progress {
+        p.set_points(progress::WEIGHT_READ_MFT + progress::WEIGHT_EXPAND);
+        p.set_stage("写索引快照");
     }
     Ok(index)
+}
+
+// 纯遍历数出目标子树里会被处理的节点数，不打开文件，用来做进度的真实分母。
+fn count_subtree(map: &HashMap<u64, MftNode>, children: &HashMap<u64, Vec<u64>>,
+                 root_frn: u64, root: &str, excludes: &[String]) -> u64
+{
+    let mut count = 0u64;
+    let mut stack: Vec<(u64, String)> = vec![(root_frn, root.to_string())];
+    while let Some((frn, parent_path)) = stack.pop() {
+        let kids = match children.get(&frn) {
+            Some(k) => k,
+            None => continue,
+        };
+        for &child in kids {
+            let node = match map.get(&child) {
+                Some(n) => n,
+                None => continue,
+            };
+            if node.name.is_empty() || node.name == "." || node.name.starts_with('$') {
+                continue;
+            }
+            let path = format!("{}/{}", parent_path, node.name);
+            if excludes.iter().any(|p| glob_match(p, &path)) { continue; }
+            count += 1;
+            if node.is_dir {
+                stack.push((child, path));
+            }
+        }
+    }
+    count
 }
 
