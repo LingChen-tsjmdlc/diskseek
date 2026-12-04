@@ -128,6 +128,8 @@ pub fn save(base: &Path, index: &Index, extra_fields: bool) -> Result<()> {
     let data = encode(index, extra_fields);
     let mut f = fs::File::create(&tmp)
         .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了临时快照：{}", e)))?;
+    // 临时文件里同样是整份清单，落盘前就上锁，别留可读窗口。
+    crate::data::protect_file(&tmp.to_string_lossy())?;
     f.write_all(&data)
         .map_err(|e| corrupt(&format!("写快照失败：{}", e)))?;
     f.sync_all().map_err(|e| corrupt(&format!("刷盘失败：{}", e)))?;
@@ -136,6 +138,8 @@ pub fn save(base: &Path, index: &Index, extra_fields: bool) -> Result<()> {
         fs::remove_file(&target).map_err(|e| corrupt(&format!("替换旧快照失败：{}", e)))?;
     }
     fs::rename(&tmp, &target).map_err(|e| corrupt(&format!("快照改名失败：{}", e)))?;
+    // 快照里有全盘文件名，写到自定义路径时也要逐份上锁。
+    crate::data::protect_file(&target.to_string_lossy())?;
     Ok(())
 }
 
@@ -144,12 +148,25 @@ fn modified_at(p: &Path) -> SystemTime {
 }
 
 pub fn load(base: &Path) -> Result<(Index, i64, bool)> {
-    let mut candidates: Vec<_> = ["a", "b"].into_iter().map(|which| slot(base, which))
-        .filter(|p| p.exists()).map(|p| (modified_at(&p), p)).collect();
-    candidates.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    if candidates.is_empty() {
-        return Err(AppError::new("SNAPSHOT_MISSING", "快照文件不存在"));
+    let mut candidates: Vec<_> = Vec::new();
+    let mut denied = false;
+    for which in ["a", "b"] {
+        let p = slot(base, which);
+        match fs::metadata(&p) {
+            Ok(_) => candidates.push((modified_at(&p), p)),
+            // 存在但读不到（权限不足）要和「根本没有」分开报，否则会误导成没建过索引。
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
+            Err(_) => {}
+        }
     }
+    if candidates.is_empty() {
+        return Err(if denied {
+            AppError::new("PERMISSION_DENIED", "没有权限读快照，只能本人和系统账户读")
+        } else {
+            AppError::new("SNAPSHOT_MISSING", "快照文件不存在")
+        });
+    }
+    candidates.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     let mut error = corrupt("两份快照都校验失败或被外部改动");
     for (at, p) in candidates {
         match fs::read(&p) {

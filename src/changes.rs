@@ -93,6 +93,7 @@ pub fn append(path: &str, records: &[Change]) -> Result<u64> {
         rotate(path)?;
     }
     let mut seq = last_seq(path);
+    let existed = fs::metadata(path).is_ok();
     let mut f = OpenOptions::new().create(true).append(true).open(path)
         .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了变更记录：{}", e)))?;
     let mut batch = Vec::new();
@@ -103,6 +104,9 @@ pub fn append(path: &str, records: &[Change]) -> Result<u64> {
     f.write_all(&batch)
         .map_err(|e| AppError::new("INTERNAL", format!("追加变更记录失败：{}", e)))?;
     f.flush().map_err(|e| AppError::new("INTERNAL", format!("刷变更记录失败：{}", e)))?;
+    drop(f);
+    // 新文件才设权限，高频追加时不重复设。
+    if !existed { crate::data::protect_file(path)?; }
     Ok(seq)
 }
 
@@ -124,6 +128,9 @@ fn rotate(path: &str) -> Result<()> {
         writeln!(f, "{}", line)
             .map_err(|e| AppError::new("INTERNAL", format!("轮转写入失败：{}", e)))?;
     }
+    drop(f);
+    // 轮转是整份重建，权限跟着重建一次。
+    crate::data::protect_file(path)?;
     Ok(())
 }
 
@@ -163,8 +170,10 @@ pub fn read_watermark(state_dir: &str) -> u64 {
 }
 
 pub fn write_watermark(state_dir: &str, seq: u64) -> Result<()> {
-    fs::write(watermark_path(state_dir), seq.to_string())
-        .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了水位：{}", e)))
+    let path = watermark_path(state_dir);
+    fs::write(&path, seq.to_string())
+        .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了水位：{}", e)))?;
+    crate::data::protect_file(&path)
 }
 
 pub fn apply(index: &mut Index, changes: &[Change], excludes: &[String]) -> Result<bool> {

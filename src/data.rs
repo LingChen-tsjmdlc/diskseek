@@ -68,12 +68,12 @@ pub fn config_path() -> Result<String> {
 }
 
 fn permission(path: &Path, e: std::io::Error) -> AppError {
-    AppError::new("PERMISSION_DENIED", format!("不能保护 {}：{}", path.display(), e))
+    AppError::new("PERMISSION_DENIED", format!("不能准备 {}：{}", path.display(), e))
 }
 
 fn private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
-    return crate::platform::security::Security::user_only(true)?.create_dir(path);
+    return crate::platform::security::Security::owner_and_system(true)?.create_dir(path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -100,7 +100,7 @@ fn private_file(path: &Path) -> std::io::Result<()> {
         if meta.file_attributes() & 0x400 != 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "配置不能指向链接"));
         }
-        crate::platform::security::Security::user_only(false)?.protect_path(path)
+        crate::platform::security::Security::owner_and_system(false)?.protect_path(path)
     }
     #[cfg(unix)]
     {
@@ -133,6 +133,13 @@ pub fn ensure() -> Result<()> {
     private_file(&p).map_err(|e| permission(&p, e))
 }
 
+/// 给自己写的数据文件上锁：拒绝链接，只让当前用户和系统账户访问。
+/// 用配置把文件放到别处时，靠这一步兜住父目录没有继承权限的情况。
+pub fn protect_file(path: &str) -> Result<()> {
+    let p = Path::new(path);
+    private_file(p).map_err(|e| permission(p, e))
+}
+
 pub fn ensure_state_dir(dir: &str) -> Result<()> {
     let path = Path::new(dir);
     if path == root()?.join("state") {
@@ -144,16 +151,23 @@ pub fn ensure_state_dir(dir: &str) -> Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use crate::platform::security::as_anonymous;
+    use crate::platform::security::{as_anonymous, describe};
 
     #[test]
-    fn windows_default_permissions_allow_only_owner() {
+    fn windows_default_permissions_allow_owner_and_system_only() {
         let dir = std::env::temp_dir().join(format!("diskseek-acl-test-{}", std::process::id()));
         private_dir(&dir).unwrap();
         let file = dir.join("config.toml");
         fs::write(&file, "private").unwrap();
         private_file(&file).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "private");
+
+        // 规则里必须有系统账户，且不能让其他用户进得来。
+        let acl = describe(&dir).unwrap();
+        assert!(acl.contains(";SY)"), "目录规则缺少系统账户：{acl}");
+        assert!(acl.starts_with("D:P"), "目录规则应禁止继承：{acl}");
+        assert_eq!(acl.matches("(A;").count(), 2, "只应有本人和系统账户：{acl}");
+
         assert!(as_anonymous(|| fs::read(&file)).is_err());
         assert!(as_anonymous(|| fs::OpenOptions::new().write(true).open(&file)).is_err());
         fs::remove_file(&file).unwrap();

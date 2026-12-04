@@ -143,8 +143,10 @@ fn read_cursor(state_dir: &str) -> u64 {
 }
 
 pub fn write_cursor(state_dir: &str, usn: u64) -> Result<()> {
-    fs::write(cursor_path(state_dir), usn.to_string())
-        .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了变更流水游标：{}", e)))
+    let path = cursor_path(state_dir);
+    fs::write(&path, usn.to_string())
+        .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了变更流水游标：{}", e)))?;
+    crate::data::protect_file(&path)
 }
 
 pub fn current_usn(roots: &[String]) -> Result<u64> {

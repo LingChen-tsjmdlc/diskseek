@@ -22,6 +22,13 @@ unsafe extern "system" {
         descriptor: *mut *mut c_void, size: *mut u32) -> i32;
     fn GetSecurityDescriptorDacl(descriptor: *mut c_void, present: *mut i32,
         acl: *mut *mut c_void, defaulted: *mut i32) -> i32;
+    #[cfg(test)]
+    fn GetSecurityInfo(handle: Handle, kind: u32, info: u32, owner: *mut *mut c_void,
+        group: *mut *mut c_void, dacl: *mut *mut c_void, sacl: *mut *mut c_void,
+        descriptor: *mut *mut c_void) -> u32;
+    #[cfg(test)]
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor: *mut c_void,
+        rev: u32, info: u32, text: *mut *mut u16, len: *mut u32) -> i32;
     fn SetSecurityInfo(handle: Handle, kind: u32, info: u32, owner: *mut c_void,
         group: *mut c_void, dacl: *mut c_void, sacl: *mut c_void) -> u32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
@@ -58,10 +65,13 @@ fn current_sid() -> io::Result<String> {
 pub struct Security(*mut c_void);
 
 impl Security {
-    pub fn user_only(inherit: bool) -> io::Result<Self> {
+    /// 生成「当前用户 + 系统账户」可完全访问、且不继承上级的权限表。
+    /// inherit 为真时子对象自动继承这份权限。
+    pub fn owner_and_system(inherit: bool) -> io::Result<Self> {
         let sid = current_sid()?;
         let flags = if inherit { "OICI" } else { "" };
-        let sddl: Vec<u16> = format!("D:P(A;{flags};GA;;;{sid})").encode_utf16().chain([0]).collect();
+        let sddl: Vec<u16> = format!("D:P(A;{flags};GA;;;{sid})(A;{flags};GA;;;SY)")
+            .encode_utf16().chain([0]).collect();
         let mut descriptor = null_mut();
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1,
             &mut descriptor, null_mut()) } == 0 {
@@ -134,4 +144,30 @@ pub fn as_anonymous<T>(action: impl FnOnce() -> T) -> T {
 fn path_wide(path: &Path) -> Vec<u16> {
     let normalized = path.as_os_str().encode_wide().map(|c| if c == 47 { 92 } else { c });
     normalized.chain([0]).collect()
+}
+
+/// 读出路径实际的访问控制规则，写成可读字符串；只在测试里用来核对。
+#[cfg(test)]
+pub fn describe(path: &Path) -> io::Result<String> {
+    let name = path_wide(path);
+    unsafe {
+        let handle = CreateFileW(name.as_ptr(), 0x0002_0000, 7, null_mut(), 3,
+            0x0220_0000, null_mut());
+        if handle as isize == -1 { return Err(io::Error::last_os_error()); }
+        let mut descriptor = null_mut();
+        let code = GetSecurityInfo(handle, 1, 0x4, null_mut(), null_mut(),
+            null_mut(), null_mut(), &mut descriptor);
+        CloseHandle(handle);
+        if code != 0 { return Err(io::Error::from_raw_os_error(code as i32)); }
+        let mut text = null_mut();
+        let mut len = 0;
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor,
+            1, 0x4, &mut text, &mut len);
+        LocalFree(descriptor);
+        if ok == 0 { return Err(io::Error::last_os_error()); }
+        let slice = std::slice::from_raw_parts(text, len as usize);
+        let s = String::from_utf16_lossy(slice).trim_end_matches('\0').to_string();
+        LocalFree(text.cast());
+        Ok(s)
+    }
 }

@@ -146,7 +146,7 @@ mod imp {
 
     pub fn server(path: &str) -> Result<Server> {
         let name = pipe_name(path);
-        let security = Security::user_only(false).map_err(|e| {
+        let security = Security::owner_and_system(false).map_err(|e| {
             AppError::new("PERMISSION_DENIED", format!("不能设置本地通道权限：{e}"))
         })?;
         let guard = instance(&name, &security, true).map_err(|e| {
@@ -195,10 +195,13 @@ mod imp {
                 std::ptr::null_mut(), 3, 0x80 | CLIENT_IDENTIFICATION, std::ptr::null_mut())
         };
         if invalid(h) {
-            return Err(AppError::new(
-                "SERVICE_NOT_RUNNING",
-                "连不上常驻服务，不会退回旧快照",
-            ));
+            // 5 是拒绝访问：服务在跑，但这个账户没被通道放行，不能说成没起来。
+            let denied = io::Error::last_os_error().raw_os_error() == Some(5);
+            return Err(if denied {
+                AppError::new("PERMISSION_DENIED", "没有权限连接本地通道，只能本人和系统账户连")
+            } else {
+                AppError::new("SERVICE_NOT_RUNNING", "连不上常驻服务，不会退回旧快照")
+            });
         }
         Ok(Client { h, buf: Vec::new() })
     }
