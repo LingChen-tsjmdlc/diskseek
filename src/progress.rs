@@ -90,6 +90,16 @@ impl Progress {
         let at = if end > 0 { end } else { now() };
         (at - start).max(0) as u64
     }
+
+    /// 渲染成一行给人看的进度条，百分比固定两位小数。
+    pub fn render(&self) -> String {
+        const WIDTH: usize = 24;
+        let pct = self.percent();
+        let filled = ((pct / 100.0 * WIDTH as f64).round() as usize).min(WIDTH);
+        format!("{:.2}% [{}{}] {}  已用 {} 秒",
+            pct, "█".repeat(filled), "░".repeat(WIDTH - filled),
+            self.stage(), self.elapsed_secs())
+    }
 }
 
 // 按「已完成 / 总数」换算本阶段应得的万分点，避免出现假进度。

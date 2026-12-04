@@ -26,7 +26,6 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetCurrentThread() -> Handle;
     fn SetThreadPriority(h: Handle, priority: i32) -> i32;
-    fn GetThreadPriority(h: Handle) -> i32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -195,10 +194,14 @@ mod tests {
     }
 }
 
-// THREAD_PRIORITY_BELOW_NORMAL = -1；后台线程用它让出 CPU 给前台查询。
+// 后台模式：CPU 和磁盘 IO 同时降到最低优先级，前台程序先拿资源。
+// 磁盘空闲时仍能跑满，繁忙时自动让路，所以既快又不卡。
+const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+
 pub fn lower_priority() -> bool {
     unsafe {
         let h = GetCurrentThread();
-        SetThreadPriority(h, -1) != 0 && GetThreadPriority(h) == -1
+        SetThreadPriority(h, THREAD_MODE_BACKGROUND_BEGIN) != 0
+            || SetThreadPriority(h, -1) != 0
     }
 }

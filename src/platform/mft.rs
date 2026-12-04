@@ -152,7 +152,7 @@ fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
     let mut map: HashMap<u64, MftNode> = HashMap::new();
     let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut start: u64 = 0;
-    let mut buf = vec![0u8; 512 * 1024];
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
     let total_records = mft_record_count(h);
     let mut seen: u64 = 0;
     loop {
@@ -274,8 +274,163 @@ fn stat_with_flags(wide_path: &[u16], is_dir: bool, extra: u32) -> std::result::
     Ok((size, mtime))
 }
 
-fn directory_metadata(parent: &str) -> HashMap<String, std::fs::Metadata> {
-    let path = if parent.ends_with(':') { format!("{parent}/") } else { parent.into() };
+// 子项达到这个数才批量读整个目录；小目录逐条取属性更快。可用环境变量覆盖，供对比测量。
+fn dir_threshold() -> usize {
+    std::env::var("DISKSEEK_DIR_THRESHOLD").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(4)
+}
+
+// 读目录时的线程数：跟着 CPU 核数走，封顶 16。实测这台 20 核机器 16 路最稳，再多反而抖。
+fn io_threads() -> usize {
+    std::env::var("DISKSEEK_IO_THREADS").ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism()
+            .map(|n| n.get()).unwrap_or(8).min(16).max(4))
+}
+
+// 一个待展开的目录；mtime 是本目录自身的修改时间，会写进子项的 parent_mtime。
+struct DirTask {
+    frn: u64,
+    path: String,
+    mtime: i64,
+}
+
+// 一批目录处理完的产出；错误按系统错误码分组，保留最多 3 条样本。
+#[derive(Default)]
+struct DirOutput {
+    entries: Vec<Entry>,
+    subdirs: Vec<DirTask>,
+    skip_reasons: HashMap<u32, (u64, Vec<String>)>,
+}
+
+impl DirOutput {
+    fn merge(&mut self, other: DirOutput) {
+        self.entries.extend(other.entries);
+        self.subdirs.extend(other.subdirs);
+        for (code, (count, samples)) in other.skip_reasons {
+            let slot = self.skip_reasons.entry(code).or_insert((0, Vec::new()));
+            slot.0 += count;
+            for s in samples {
+                if slot.1.len() < 3 { slot.1.push(s); }
+            }
+        }
+    }
+}
+
+// 处理一批目录：只读，可安全并发；不修改传入的两张表。
+fn process_dirs(tasks: &[DirTask], map: &HashMap<u64, MftNode>,
+                children: &HashMap<u64, Vec<u64>>, excludes: &[String]) -> DirOutput
+{
+    let mut out = DirOutput::default();
+    for task in tasks {
+        let kids = match children.get(&task.frn) {
+            Some(k) => k,
+            None => continue,
+        };
+        // 子项多的目录一次读全（一次系统调用拿回全部属性），少的逐条问更快。
+        let mut listed = if kids.len() >= dir_threshold() {
+            directory_metadata(&task.path)
+        } else { HashMap::new() };
+        for &child in kids {
+            let node = match map.get(&child) {
+                Some(n) => n,
+                None => continue,
+            };
+            if node.name.is_empty() || node.name == "." || node.name.starts_with('$') {
+                continue;
+            }
+            let path = format!("{}/{}", task.path, node.name);
+            if excludes.iter().any(|p| glob_match(p, &path)) { continue; }
+            let stat = match listed.remove(&node.name) {
+                Some(meta) if meta.is_dir() == node.is_dir => Ok((
+                    if node.is_dir { 0 } else { meta.file_size() },
+                    filetime_to_unix(meta.last_write_time()),
+                )),
+                _ => stat_path(&path, node.is_dir),
+            };
+            let (size, mtime) = match stat {
+                Ok(v) => v,
+                Err(code) => {
+                    let slot = out.skip_reasons.entry(code).or_insert((0, Vec::new()));
+                    slot.0 += 1;
+                    if slot.1.len() < 3 { slot.1.push(path); }
+                    continue;
+                }
+            };
+            out.entries.push(Entry {
+                name: node.name.clone(),
+                dir: task.path.clone(),
+                is_dir: node.is_dir,
+                ext: if node.is_dir {
+                    String::new()
+                } else {
+                    match node.name.rfind('.') {
+                        Some(i) if i > 0 => node.name[i + 1..].to_string(),
+                        _ => String::new(),
+                    }
+                },
+                size,
+                mtime,
+                parent_mtime: task.mtime,
+                path: path.clone(),
+            });
+            if node.is_dir {
+                out.subdirs.push(DirTask { frn: child, path, mtime });
+            }
+        }
+    }
+    out
+}
+
+// 按层展开：每层里的目录并发去读，读完整层再拼下一层。
+// 返回全部条目；每层读完回调一次进度，回调参数是（已完成条目数, 估算剩余条目数）。
+fn expand_levels(
+    mut level: Vec<DirTask>,
+    map: &HashMap<u64, MftNode>,
+    children: &HashMap<u64, Vec<u64>>,
+    excludes: &[String],
+    low_priority: bool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> DirOutput
+{
+    let mut total = DirOutput::default();
+    let mut done: u64 = 0;
+    let threads = io_threads();
+    while !level.is_empty() {
+        let width = level.len().div_ceil(threads).max(1);
+        let mut merged = if level.len() < 8 {
+            process_dirs(&level, map, children, excludes)
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = level.chunks(width).map(|slice| {
+                    s.spawn(move || {
+                        // 低优先级模式下每个读目录线程都进后台模式，不和前台程序抢 CPU 与磁盘。
+                        if low_priority { crate::platform::lower_background_priority(); }
+                        process_dirs(slice, map, children, excludes)
+                    })
+                }).collect();
+                let mut acc = DirOutput::default();
+                for h in handles {
+                    if let Ok(part) = h.join() { acc.merge(part); }
+                }
+                acc
+            })
+        };
+        done += merged.entries.len() as u64;
+        // 下一层直接把内容搬走，不整层克隆路径字符串。
+        let next_level = std::mem::take(&mut merged.subdirs);
+        // 剩余量直接从总表里数已知子项数，不用真去走一遍。
+        let remaining: u64 = next_level.iter()
+            .map(|d| children.get(&d.frn).map(|k| k.len() as u64).unwrap_or(0))
+            .sum();
+        on_progress(done, remaining);
+        total.merge(merged);
+        level = next_level;
+    }
+    total
+}
+
+fn directory_metadata(parent: &str) -> HashMap<String, std::fs::Metadata> {    let path = if parent.ends_with(':') { format!("{parent}/") } else { parent.into() };
     let Ok(items) = std::fs::read_dir(path) else { return HashMap::new(); };
     items.flatten().filter_map(|item| {
         let meta = item.metadata().ok()?;
@@ -320,7 +475,7 @@ fn find_root_frn(map: &HashMap<u64, MftNode>, letter: &str, root: &str) -> Optio
 
 // 顺序读磁盘自己那张总表建索引，然后只展开目标根目录下的子树。
 pub fn scan(roots: &[String], excludes: &[String], progress: Option<&Progress>,
-            base: u64, weight: u64) -> Result<Index>
+            base: u64, weight: u64, low_priority: bool) -> Result<Index>
 {
     if roots.is_empty() {
         return Err(AppError::new("INVALID_ARGUMENT", "没给要索引的根目录"));
@@ -332,12 +487,8 @@ pub fn scan(roots: &[String], excludes: &[String], progress: Option<&Progress>,
         })?;
         by_volume.entry(letter).or_default().push(normalize_root(r));
     }
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut skipped: u64 = 0;
-    // 错误码 -> (数量, 最多 3 条样本路径)
-    let mut skip_reasons: HashMap<u32, (u64, Vec<String>)> = HashMap::new();
+    let mut collected = DirOutput::default();
     let mut enumerate_elapsed = Duration::ZERO;
-    let mut count_elapsed = Duration::ZERO;
     let mut metadata_elapsed = Duration::ZERO;
     let volume_count = by_volume.len().max(1) as u64;
     let volume_weight = weight / volume_count;
@@ -367,21 +518,12 @@ pub fn scan(roots: &[String], excludes: &[String], progress: Option<&Progress>,
         };
         unsafe { CloseHandle(h); }
         enumerate_elapsed += enumerate_start.elapsed();
-        let count_start = Instant::now();
-        // 先纯遍历数一遍子树节点，得到真实分母，再逐条取属性时按比例报进度。
-        let mut target_total: u64 = 0;
-        for root in &normalized {
-            if let Some(frn) = find_root_frn(&map, &letter, root) {
-                target_total += count_subtree(&map, &children, frn, root, excludes);
-            }
-        }
-        count_elapsed += count_start.elapsed();
         let metadata_start = Instant::now();
-        let mut target_done: u64 = 0;
         let expand_base = volume_base + read_weight;
         if let Some(p) = progress {
             p.set_stage(&format!("展开 {} 卷的目录树", letter));
         }
+        let mut level: Vec<DirTask> = Vec::new();
         for root in &normalized {
             let root_frn = find_root_frn(&map, &letter, root).ok_or_else(|| {
                 AppError::new(
@@ -391,85 +533,33 @@ pub fn scan(roots: &[String], excludes: &[String], progress: Option<&Progress>,
             })?;
             let root_path = if root.ends_with(':') { format!("{root}/") } else { root.clone() };
             let root_mtime = stat_path(&root_path, true).map(|(_, t)| t).unwrap_or(0);
-            let mut stack: Vec<(u64, String, i64)> = vec![(root_frn, root.clone(), root_mtime)];
-            while let Some((frn, parent_path, parent_mtime)) = stack.pop() {
-                let kids = match children.get(&frn) {
-                    Some(k) => k,
-                    None => continue,
-                };
-                let mut listed = if kids.len() >= 8 {
-                    directory_metadata(&parent_path)
-                } else { HashMap::new() };
-                for &child in kids {
-                    let node = match map.get(&child) {
-                        Some(n) => n,
-                        None => continue,
-                    };
-                    if node.name.is_empty() || node.name == "." || node.name.starts_with('$') {
-                        continue;
-                    }
-                    let path = format!("{}/{}", parent_path, node.name);
-                    if excludes.iter().any(|p| glob_match(p, &path)) { continue; }
-                    let ext = if node.is_dir {
-                        String::new()
-                    } else {
-                        match node.name.rfind('.') {
-                            Some(i) if i > 0 => node.name[i + 1..].to_string(),
-                            _ => String::new(),
-                        }
-                    };
-                    target_done += 1;
-                    if let Some(p) = progress {
-                        p.set_points(expand_base
-                            + progress::scaled(target_done, target_total, expand_weight));
-                    }
-                    let stat = match listed.remove(&node.name) {
-                        Some(meta) if meta.is_dir() == node.is_dir => Ok((
-                            if node.is_dir { 0 } else { meta.file_size() },
-                            filetime_to_unix(meta.last_write_time()),
-                        )),
-                        _ => stat_path(&path, node.is_dir),
-                    };
-                    let (size, mtime) = match stat {
-                        Ok(v) => v,
-                        Err(code) => {
-                            skipped += 1;
-                            let slot = skip_reasons.entry(code).or_insert((0, Vec::new()));
-                            slot.0 += 1;
-                            if slot.1.len() < 3 { slot.1.push(path.clone()); }
-                            continue;
-                        }
-                    };
-                    entries.push(Entry {
-                        path: path.clone(),
-                        name: node.name.clone(),
-                        dir: parent_path.clone(),
-                        is_dir: node.is_dir,
-                        ext,
-                        size,
-                        mtime,
-                        parent_mtime,
-                    });
-                    if node.is_dir {
-                        stack.push((child, path, mtime));
-                    }
-                }
-            }
+            level.push(DirTask { frn: root_frn, path: root.clone(), mtime: root_mtime });
         }
+        let mut reached: u64 = 0;
+        let out = expand_levels(level, &map, &children, excludes, low_priority, |done, remaining| {
+            if let Some(p) = progress {
+                let points = expand_base
+                    + progress::scaled(done, done + remaining, expand_weight);
+                if points > reached { reached = points; }
+                p.set_points(reached.min(base + weight));
+            }
+        });
         metadata_elapsed += metadata_start.elapsed();
+        collected.merge(out);
         volume_index += 1;
     }
     let sort_start = Instant::now();
-    let mut index = Index { entries };
+    let mut index = Index { entries: collected.entries };
     index.sort();
     if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
-        eprintln!("mft_timing_ms enumerate={} count={} metadata={} sort={}",
-            enumerate_elapsed.as_millis(), count_elapsed.as_millis(), metadata_elapsed.as_millis(),
+        eprintln!("mft_timing_ms enumerate={} metadata={} sort={}",
+            enumerate_elapsed.as_millis(), metadata_elapsed.as_millis(),
             sort_start.elapsed().as_millis());
     }
+    let skipped: u64 = collected.skip_reasons.values().map(|(c, _)| *c).sum();
     if skipped > 0 {
         eprintln!("主文件表：{} 条路径取不到属性，按既定规则过滤", skipped);
-        let mut reasons: Vec<_> = skip_reasons.iter().collect();
+        let mut reasons: Vec<_> = collected.skip_reasons.iter().collect();
         reasons.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         for (code, (count, samples)) in reasons {
             eprintln!("  错误码 {}（{}）：{} 条", code, describe_error(*code), count);
@@ -482,36 +572,6 @@ pub fn scan(roots: &[String], excludes: &[String], progress: Option<&Progress>,
         p.set_points(base + weight);
     }
     Ok(index)
-}
-
-// 纯遍历数出目标子树里会被处理的节点数，不打开文件，用来做进度的真实分母。
-fn count_subtree(map: &HashMap<u64, MftNode>, children: &HashMap<u64, Vec<u64>>,
-                 root_frn: u64, root: &str, excludes: &[String]) -> u64
-{
-    let mut count = 0u64;
-    let mut stack: Vec<(u64, String)> = vec![(root_frn, root.to_string())];
-    while let Some((frn, parent_path)) = stack.pop() {
-        let kids = match children.get(&frn) {
-            Some(k) => k,
-            None => continue,
-        };
-        for &child in kids {
-            let node = match map.get(&child) {
-                Some(n) => n,
-                None => continue,
-            };
-            if node.name.is_empty() || node.name == "." || node.name.starts_with('$') {
-                continue;
-            }
-            let path = format!("{}/{}", parent_path, node.name);
-            if excludes.iter().any(|p| glob_match(p, &path)) { continue; }
-            count += 1;
-            if node.is_dir {
-                stack.push((child, path));
-            }
-        }
-    }
-    count
 }
 
 #[cfg(test)]
@@ -534,6 +594,52 @@ mod tests {
         let path = std::env::current_exe().unwrap();
         let path = path.to_str().unwrap();
         assert_eq!(stat_path(path, false), stat_with_flags(&wide(&win_path(path)), false, 0));
+    }
+
+    // 建一棵 10 个目录、每目录 2 个文件的真树，确认并发展开的结果和预期一致。
+    #[test]
+    fn layered_expand_collects_every_entry() {
+        let base = std::env::temp_dir().join(format!("diskseek-expand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let subs = 10u64;
+        for i in 0..subs {
+            let d = base.join(format!("d{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("a.txt"), b"x").unwrap();
+            std::fs::write(d.join("b.txt"), b"y").unwrap();
+        }
+        let base_str = base.to_string_lossy().replace('\\', "/");
+
+        let mut map: HashMap<u64, MftNode> = HashMap::new();
+        let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+        map.insert(100, MftNode { parent: 5, name: "root".into(), is_dir: true });
+        let mut kids = Vec::new();
+        for i in 0..subs {
+            let dir_frn = 101 + i;
+            map.insert(dir_frn, MftNode { parent: 100, name: format!("d{i}"), is_dir: true });
+            kids.push(dir_frn);
+            children.insert(dir_frn, vec![200 + i * 2, 201 + i * 2]);
+            map.insert(200 + i * 2, MftNode { parent: dir_frn, name: "a.txt".into(), is_dir: false });
+            map.insert(201 + i * 2, MftNode { parent: dir_frn, name: "b.txt".into(), is_dir: false });
+        }
+        children.insert(100, kids);
+
+        let level = vec![DirTask { frn: 100, path: base_str.clone(), mtime: 7 }];
+        let mut last = (0u64, 0u64);
+        let out = expand_levels(level, &map, &children, &[], false, |done, remaining| {
+            last = (done, remaining);
+        });
+        // 10 个子目录 + 20 个文件
+        assert_eq!(out.entries.len(), 30, "条目数不对");
+        assert!(out.subdirs.is_empty(), "最后一层不该再有子目录");
+        assert_eq!(out.entries.iter().filter(|e| e.is_dir).count(), subs as usize);
+        assert!(out.entries.iter().all(|e| e.path.starts_with(&base_str)));
+        assert!(out.skip_reasons.is_empty(), "不该有取不到属性的条目");
+        assert_eq!(last.0, 30, "进度累计的完成数不对");
+        assert_eq!(out.entries.iter().filter(|e| e.parent_mtime == 7).count(), subs as usize);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

@@ -85,7 +85,7 @@ pub struct ScanOutcome {
 }
 
 pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
-                 progress: Option<&crate::progress::Progress>)
+                 progress: Option<&crate::progress::Progress>, low_priority: bool)
     -> Result<ScanOutcome>
 {
     if let Some(p) = progress {
@@ -110,7 +110,7 @@ pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
             let label = volume.as_ref().map(|v| format!("{v}:"))
                 .unwrap_or_else(|| paths.join(", "));
             let result = match volume {
-                Some(_) => mft::scan(&paths, excludes, progress, base, end - base),
+                Some(_) => mft::scan(&paths, excludes, progress, base, end - base, low_priority),
                 None => Err(AppError::new("INVALID_ARGUMENT", "根目录不在本地盘符下")),
             };
             let idx = match result {

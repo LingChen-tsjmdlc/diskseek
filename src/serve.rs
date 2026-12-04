@@ -85,7 +85,8 @@ fn do_reconcile(s: &Shared) -> Result<()> {
         };
         #[cfg(windows)]
         let usn_before = platform::usn::current_usn(&cfg.roots).ok();
-        let out = reconcile::full_scan(&cfg.roots, &cfg.excludes, cfg.mft_first, Some(&s.progress))?;
+        let out = reconcile::full_scan(&cfg.roots, &cfg.excludes, cfg.mft_first,
+            Some(&s.progress), cfg.low_priority)?;
         let mut idx = out.index;
         s.progress.set_stage("补齐扫描期间的变化");
         let saved_seq = {
@@ -687,6 +688,31 @@ pub fn start(cfg: Config) -> Result<String> {
         record_lock: Default::default(),
     };
     let mut listener = ipc::server(&cfg.socket_path)?;
+    // 常驻模式下也在终端显示扫盘进度，不然用户不知道后台扫到哪了。
+    if cfg.progress {
+        let shown = shared.clone();
+        thread::spawn(move || {
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            let mut last = String::new();
+            while !shown.stop.load(Ordering::Relaxed) {
+                if shown.progress.active() {
+                    let key = format!("{:.2}|{}", shown.progress.percent(), shown.progress.stage());
+                    if key != last {
+                        if tty {
+                            eprint!("\r扫描进度 {}", shown.progress.render());
+                        } else {
+                            eprintln!("扫描进度 {}", shown.progress.render());
+                        }
+                        last = key;
+                    }
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if tty && !last.is_empty() {
+                eprintln!("\r扫描进度 {}", shown.progress.render());
+            }
+        });
+    }
     let bg = shared.clone();
     thread::spawn(move || reconcile_loop(bg));
     let poller = shared.clone();

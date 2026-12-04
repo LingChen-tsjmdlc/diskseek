@@ -98,16 +98,26 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s = stop.clone();
         let handle = std::thread::spawn(move || {
+            // 终端里原地刷新一行；重定向到文件时只在进度或阶段变化时追加一行。
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
             let mut last = String::new();
             while !s.load(std::sync::atomic::Ordering::Relaxed) {
-                let line = format!("{:.2}% {}", p.percent(), p.stage());
-                if line != last {
-                    eprintln!("扫描进度 {}", line);
-                    last = line;
+                let key = format!("{:.2}|{}", p.percent(), p.stage());
+                if key != last {
+                    if tty {
+                        eprint!("\r扫描进度 {}", p.render());
+                    } else {
+                        eprintln!("扫描进度 {}", p.render());
+                    }
+                    last = key;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            eprintln!("扫描进度 {:.2}% {}", p.percent(), p.stage());
+            if tty {
+                eprintln!("\r扫描进度 {}", p.render());
+            } else {
+                eprintln!("扫描进度 {}", p.render());
+            }
         });
         Some((handle, stop))
     } else {
@@ -117,7 +127,7 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
     let watermark = changes::last_seq(&cfg.service_record_path);
     #[cfg(windows)]
     let usn_before = platform::usn::current_usn(&cfg.roots).ok();
-    let outcome = reconcile::full_scan(&cfg.roots, &cfg.excludes, cfg.mft_first, Some(&prog))
+    let outcome = reconcile::full_scan(&cfg.roots, &cfg.excludes, cfg.mft_first, Some(&prog), cfg.low_priority)
         .and_then(|out| {
             let scan_ms = started.elapsed().as_millis();
             let save_started = Instant::now();
