@@ -11,7 +11,7 @@ use crate::reconcile;
 use crate::regex;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,15 @@ pub struct Shared {
     pub need_rescan: Arc<AtomicBool>,
     pub progress: Arc<crate::progress::Progress>,
     pub degraded_volumes: Arc<RwLock<Vec<String>>>,
+    first_index_ready: Arc<AtomicBool>,
+    scan_lock: Arc<Mutex<()>>,
+    reconcile_low_priority: Arc<AtomicBool>,
+    collector_low_priority: Arc<AtomicBool>,
+    startup_quick_check_roots: usize,
+    snapshot_extra_fields: Arc<AtomicBool>,
+    event_overflows: Arc<std::sync::atomic::AtomicU64>,
+    completed_reconciles: Arc<std::sync::atomic::AtomicU64>,
+    record_lock: Arc<Mutex<()>>,
 }
 
 fn now() -> i64 {
@@ -64,73 +73,61 @@ fn replay_into(idx: &mut Index, record_path: &str, seq_before: u64,
     latest
 }
 
-fn do_reconcile(s: &Shared) {
-    let (roots, excludes, snapshot_path, record_path, state_dir) = match s.cfg.read() {
-        Ok(c) => (
-            c.roots.clone(),
-            c.excludes.clone(),
-            c.snapshot_path.clone(),
-            c.service_record_path.clone(),
-            c.state_dir.clone(),
-        ),
-        Err(_) => return,
-    };
-    if roots.is_empty() {
+fn do_reconcile(s: &Shared) -> Result<()> {
+    let _scan = s.scan_lock.lock().map_err(|_| AppError::new("INTERNAL", "对账锁不可用"))?;
+    s.need_rescan.store(false, Ordering::Relaxed);
+    let cfg = s.cfg.read().map_err(|_| AppError::new("INTERNAL", "配置读不了"))?.clone();
+    if !s.first_index_ready.load(Ordering::Acquire) { set_state(s, "building"); }
+    let result: Result<()> = (|| {
+        let seq_before = {
+            let _record = s.record_lock.lock().map_err(|_| AppError::new("INTERNAL", "变更流水锁不可用"))?;
+            changes::last_seq(&cfg.service_record_path)
+        };
+        #[cfg(windows)]
+        let usn_before = platform::usn::current_usn(&cfg.roots).ok();
+        let out = reconcile::full_scan(&cfg.roots, &cfg.excludes, cfg.mft_first, Some(&s.progress))?;
+        let mut idx = out.index;
+        s.progress.set_stage("补齐扫描期间的变化");
+        let saved_seq = {
+            let _record = s.record_lock.lock().map_err(|_| AppError::new("INTERNAL", "变更流水锁不可用"))?;
+            replay_into(&mut idx, &cfg.service_record_path, seq_before, &cfg.excludes, &cfg.roots)
+        };
+        s.progress.set_stage("写索引快照");
+        index::snapshot::save(Path::new(&cfg.snapshot_path), &idx, cfg.index_extra_fields)?;
+        s.progress.set_stage("发布索引");
+        {
+            let _record = s.record_lock.lock().map_err(|_| AppError::new("INTERNAL", "变更流水锁不可用"))?;
+            let (records, _) = changes::load_since(&cfg.service_record_path, saved_seq)?;
+            if changes::apply(&mut idx, &records, &cfg.excludes)? {
+                s.need_rescan.store(true, Ordering::Relaxed);
+            }
+            let mut cur = s.index.write().map_err(|_| AppError::new("INTERNAL", "索引写不了"))?;
+            *cur = idx;
+            s.snapshot_extra_fields.store(cfg.index_extra_fields, Ordering::Relaxed);
+        }
+        if !cfg.service_record_path.is_empty() {
+            changes::write_watermark(&cfg.state_dir, saved_seq)?;
+        }
+        #[cfg(windows)]
+        if let Some(usn) = usn_before { platform::usn::write_cursor(&cfg.state_dir, usn)?; }
+        if let Ok(mut g) = s.index_source.write() { *g = out.index_source.into(); }
+        if let Ok(mut g) = s.degraded_volumes.write() { *g = out.degraded_volumes; }
+        if let Ok(mut g) = s.degraded.write() { *g = out.degraded_reason; }
+        s.last_reconcile.store(now(), Ordering::Relaxed);
+        s.fresh.store(true, Ordering::Relaxed);
+        set_state(s, "ready");
+        s.first_index_ready.store(true, Ordering::Release);
+        s.completed_reconciles.fetch_add(1, Ordering::Relaxed);
+        s.progress.finish();
+        Ok(())
+    })();
+    if let Err(e) = &result {
         s.fresh.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = s.degraded.write() { *g = Some(e.message.clone()); }
+        s.progress.fail();
         set_state(s, "failed");
-        return;
     }
-    // 记下对账开始时的流水位置，扫描要几分钟，期间的变化全靠这段补回来。
-    let seq_before = if record_path.is_empty() { 0 } else { changes::last_seq(&record_path) };
-    let outcome = reconcile::full_scan(&roots, &excludes,
-        s.cfg.read().map(|c| c.mft_first).unwrap_or(true), Some(&s.progress));
-    match outcome {
-        Ok(out) => {
-            let mut idx = out.index;
-            // 把对账期间新写进流水的事件补进新索引，再换表。
-            let replayed_to = replay_into(&mut idx, &record_path, seq_before, &excludes, &roots);
-            if let Ok(mut g) = s.index_source.write() {
-                *g = if out.degraded_reason.is_some() {
-                    "遍历目录树（降级）".into()
-                } else {
-                    "主文件表（顺序读总表）".into()
-                };
-            }
-            if let Ok(mut g) = s.degraded_volumes.write() {
-                *g = out.degraded_volumes;
-            }
-            if let Some(reason) = out.degraded_reason {
-                if let Ok(mut g) = s.degraded.write() {
-                    *g = Some(format!("全量对账退化到遍历目录树：{}", reason));
-                }
-            } else if let Ok(mut g) = s.degraded.write() {
-                *g = None;
-            }
-            if let Ok(mut cur) = s.index.write() {
-                *cur = idx;
-                let _ = index::snapshot::save(Path::new(&snapshot_path), &cur);
-            }
-            if !record_path.is_empty() {
-                let _ = changes::write_watermark(&state_dir, replayed_to);
-            }
-            #[cfg(windows)]
-            {
-                if let Ok(usn) = platform::usn::current_usn(&roots) {
-                    let _ = platform::usn::write_cursor(&state_dir, usn);
-                }
-            }
-            s.fresh.store(true, Ordering::Relaxed);
-            s.last_reconcile.store(now(), Ordering::Relaxed);
-            s.progress.add(crate::progress::WEIGHT_SAVE);
-            s.progress.finish();
-            set_state(s, "ready");
-        }
-        Err(_) => {
-            s.fresh.store(false, Ordering::Relaxed);
-            s.progress.set_stage("失败");
-            set_state(s, "failed");
-        }
-    }
+    result
 }
 
 fn wait_secs(s: &Shared, n: u64) -> bool {
@@ -143,18 +140,18 @@ fn wait_secs(s: &Shared, n: u64) -> bool {
 
 fn reconcile_loop(s: Shared) {
     if s.cfg.read().map(|c| c.low_priority).unwrap_or(false) {
-        platform::lower_background_priority();
+        s.reconcile_low_priority.store(platform::lower_background_priority(), Ordering::Relaxed);
     }
     loop {
         if s.stop.load(Ordering::Relaxed) { return; }
-        do_reconcile(&s);
+        let _ = do_reconcile(&s);
         let interval = s.cfg.read()
             .map(|c| c.reconcile_interval_secs.max(1))
             .unwrap_or(300);
         // 每秒看一眼溢出标志；溢出在高频写入下会连发，合并成一次重扫，不排队。
-        for _ in 0..interval.max(1) {
+        for waited in 0..interval {
             if s.stop.load(Ordering::Relaxed) { return; }
-            if s.need_rescan.swap(false, Ordering::Relaxed) { break; }
+            if waited > 0 && s.need_rescan.load(Ordering::Relaxed) { break; }
             thread::sleep(Duration::from_secs(1));
         }
     }
@@ -194,14 +191,17 @@ fn apply_events(s: &Shared, events: Vec<FsEvent>) {
             FsEvent::NeedFullRescan => {
                 // 溢出不在这里同步跑全量对账，否则采集线程被几分钟的扫描堵死。
                 // 立刻重列根目录这一层，让刚发生的变化马上可见，全量重扫由后台补。
+                s.event_overflows.fetch_add(1, Ordering::Relaxed);
                 s.need_rescan.store(true, Ordering::Relaxed);
                 roots.clone()
             }
         };
         for dir in dirty_dirs {
+            if excludes.iter().any(|pattern| reconcile::glob_match(pattern, &dir)) { continue; }
             if pending.contains_key(&dir) { continue; }
             match reconcile::list_dir(&dir, &excludes) {
                 Ok(fresh) => { pending.insert(dir, fresh); }
+                Err(_) if !Path::new(&dir).exists() => {},
                 Err(_) => need_full = true,
             }
         }
@@ -222,12 +222,16 @@ fn record_events(s: &Shared, events: &[FsEvent]) {
     if records.is_empty() { return; }
     let path = s.cfg.read().map(|c| c.service_record_path.clone()).unwrap_or_default();
     if path.is_empty() { return; }
-    let _ = changes::append(&path, &records);
+    if let Ok(_record) = s.record_lock.lock() {
+        if changes::append(&path, &records).is_err() {
+            s.need_rescan.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn collect_loop(s: Shared, roots: Vec<String>, excludes: Vec<String>, native: bool) {
     if s.cfg.read().map(|c| c.low_priority).unwrap_or(false) {
-        platform::lower_background_priority();
+        s.collector_low_priority.store(platform::lower_background_priority(), Ordering::Relaxed);
     }
     // 只有要用快检兜底时才预热它；原生采集器可用时不做首次全盘目录遍历，
     // 否则上百万条规模下要几分钟才建得起来，这段时间里新文件事件全丢。
@@ -356,10 +360,10 @@ fn search_reply(req: &Json, id: Option<i64>, s: &Shared) -> String {
     if text.is_empty() {
         return err_reply(id, "INVALID_ARGUMENT", "text 不能为空");
     }
-    // 第一份索引还没建好时不给半份清单，明确回错误码。
-    let building = s.state.read().map(|g| g.as_str() == "building").unwrap_or(false);
-    let empty = s.index.read().map(|i| i.entries.is_empty()).unwrap_or(true);
-    if building && empty && !s.fresh.load(Ordering::Relaxed) {
+    if !s.first_index_ready.load(Ordering::Acquire) {
+        if s.state.read().is_ok_and(|state| state.as_str() == "failed") {
+            return err_reply(id, "INDEX_BUILD_FAILED", "首次建索引失败，请查看状态中的原因");
+        }
         return err_reply(id, "INDEX_BUILDING", "索引还在建，稍后再查");
     }
     let regex_mode = req.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -398,6 +402,7 @@ fn search_reply(req: &Json, id: Option<i64>, s: &Shared) -> String {
                 idx.search(Index::literal_matcher(text, case_sensitive),
                     limit, cursor, max_batch)
             };
+            let extra_fields = extra_fields && s.snapshot_extra_fields.load(Ordering::Relaxed);
             let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e, extra_fields)).collect();
             (total, items, next)
         }
@@ -460,12 +465,20 @@ mod reconcile_tests {
             need_rescan: Arc::new(AtomicBool::new(false)),
             progress: crate::progress::Progress::new(),
             degraded_volumes: Arc::new(RwLock::new(vec!["D:".into()])),
+            first_index_ready: Arc::new(AtomicBool::new(state == "ready")),
+            scan_lock: Arc::new(Mutex::new(())),
+            reconcile_low_priority: Arc::new(AtomicBool::new(false)),
+            collector_low_priority: Arc::new(AtomicBool::new(false)),
+            startup_quick_check_roots: 0,
+            snapshot_extra_fields: Arc::new(AtomicBool::new(false)),
+            event_overflows: Default::default(), completed_reconciles: Default::default(),
+            record_lock: Default::default(),
         }
     }
 
     #[test]
-    fn index_building_is_reported_while_first_index_is_empty() {
-        let s = test_shared("building", false, Vec::new());
+    fn index_building_is_reported_even_if_quick_check_found_entries() {
+        let s = test_shared("building", false, vec![entry("/d/a.txt")]);
         let reply = json::parse(&search_reply(&json::parse(r#"{"op":"search","text":"x"}"#).unwrap(),
             None, &s)).unwrap();
         assert_eq!(reply.get("error").and_then(|e| e.get("code"))
@@ -474,6 +487,15 @@ mod reconcile_tests {
         let ok = json::parse(&search_reply(&json::parse(r#"{"op":"search","text":"a"}"#).unwrap(),
             None, &ready)).unwrap();
         assert_eq!(ok.get("ok").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn overflow_is_visible_and_requests_reconcile() {
+        let s = test_shared("ready", true, Vec::new());
+        apply_events(&s, vec![FsEvent::NeedFullRescan]);
+        let reply = json::parse(&status_reply(None, &s)).unwrap();
+        assert_eq!(reply.get("event_overflows").and_then(Json::as_i64), Some(1));
+        assert_eq!(reply.get("rescan_pending").and_then(Json::as_bool), Some(true));
     }
 
     #[test]
@@ -498,11 +520,9 @@ fn status_reply(id: Option<i64>, s: &Shared) -> String {
     let degraded = s.degraded.read().ok().and_then(|g| g.clone());
     let collector_mode = s.collector_mode.read().map(|g| g.clone())
         .unwrap_or_else(|_| "未知".into());
-    let state = if degraded.is_some() {
-        "degraded".to_string()
-    } else {
-        s.state.read().map(|g| g.clone()).unwrap_or_else(|_| "failed".into())
-    };
+    let base_state = s.state.read().map(|g| g.clone()).unwrap_or_else(|_| "failed".into());
+    let state = if base_state == "ready" && degraded.is_some() { "degraded".into() }
+        else { base_state };
     let (file_count, config_path, config_source, overridden, poll_interval) =
         match (s.index.read(), s.cfg.read()) {
             (Ok(idx), Ok(cfg)) => (
@@ -516,7 +536,7 @@ fn status_reply(id: Option<i64>, s: &Shared) -> String {
         };
     ok_reply(id, vec![
         ("state", Json::S(state)),
-        ("file_count", Json::U(file_count)),
+        ("file_count", Json::U(if s.first_index_ready.load(Ordering::Acquire) { file_count } else { 0 })),
         ("fresh", Json::B(s.fresh.load(Ordering::Relaxed))),
         ("last_reconcile_at", Json::I(s.last_reconcile.load(Ordering::Relaxed))),
         ("reconcile_progress", Json::F(s.progress.percent())),
@@ -535,7 +555,14 @@ fn status_reply(id: Option<i64>, s: &Shared) -> String {
         ("degraded_volumes", Json::A(s.degraded_volumes.read()
             .map(|g| g.iter().map(|v| Json::S(v.clone())).collect())
             .unwrap_or_default())),
-        ("snapshot_format_version", Json::U(1)),
+        ("reconcile_low_priority", Json::B(s.reconcile_low_priority.load(Ordering::Relaxed))),
+        ("collector_low_priority", Json::B(s.collector_low_priority.load(Ordering::Relaxed))),
+        ("startup_quick_check_roots", Json::U(s.startup_quick_check_roots as u64)),
+        ("snapshot_extra_fields", Json::B(s.snapshot_extra_fields.load(Ordering::Relaxed))),
+        ("event_overflows", Json::U(s.event_overflows.load(Ordering::Relaxed))),
+        ("completed_reconciles", Json::U(s.completed_reconciles.load(Ordering::Relaxed))),
+        ("rescan_pending", Json::B(s.need_rescan.load(Ordering::Relaxed))),
+        ("snapshot_format_version", Json::U(index::snapshot::VERSION as u64)),
     ])
 }
 
@@ -567,8 +594,11 @@ fn process(line: &str, s: &Shared) -> (String, bool) {
         "search" => (search_reply(&req, id, s), false),
         "status" => (status_reply(id, s), false),
         "rescan" => {
-            do_reconcile(s);
-            (ok_reply(id, vec![("rescanned", Json::B(true))]), false)
+            let reply = match do_reconcile(s) {
+                Ok(()) => ok_reply(id, vec![("rescanned", Json::B(true))]),
+                Err(e) => err_reply(id, e.code, &e.message),
+            };
+            (reply, false)
         }
         "shutdown" => (ok_reply(id, vec![("stopped", Json::B(true))]), true),
         "config" => {
@@ -605,44 +635,40 @@ pub fn start(cfg: Config) -> Result<String> {
         return Err(AppError::new("INVALID_ARGUMENT", "serve 要 --root 指定要索引的目录"));
     }
     let mut startup_note: Option<String> = None;
+    let (mut initial, snapshot_at, snapshot_has_extra) = match index::snapshot::load(Path::new(&cfg.snapshot_path)) {
+        Ok((idx, at, extra)) => (idx, Some(at), extra),
+        Err(_) => (Index { entries: Vec::new() }, None, false),
+    };
     #[cfg(windows)]
-    {
+    if snapshot_at.is_some() {
         match platform::usn::replay(&cfg.roots, &cfg.state_dir) {
-            Ok(records) if !records.is_empty() => {
-                let _ = changes::append(&cfg.service_record_path, &records);
-            }
+            Ok(records) if !records.is_empty() => { changes::append(&cfg.service_record_path, &records)?; }
             Ok(_) => {}
-            Err(e) => startup_note = Some(e.message.clone()),
+            Err(e) => startup_note = Some(e.message),
         }
     }
-
-    let (mut initial, snapshot_at) = match index::snapshot::load(Path::new(&cfg.snapshot_path)) {
-        Ok((idx, at)) => (idx, Some(at)),
-        Err(_) => (Index { entries: Vec::new() }, None),
-    };
     let watermark = changes::read_watermark(&cfg.state_dir);
     let (records, _) = changes::load_since(&cfg.service_record_path, watermark)?;
-    let applied = !records.is_empty();
-    if applied {
-        let _ = changes::apply(&mut initial, &records, &cfg.excludes)?;
+    let replay_incomplete = changes::apply(&mut initial, &records, &cfg.excludes)?;
+    if replay_incomplete && startup_note.is_none() {
+        startup_note = Some("变更流水需要全量重建".into());
     }
-    let mut quick_checked = false;
+    let mut quick_checked = 0;
     if cfg.quick_check_on_start {
-        // 只重列每个根目录这一层（不递归），启动时就能补上根目录里的新文件。
         for root in &cfg.roots {
             if let Ok(fresh) = reconcile::list_dir(root, &cfg.excludes) {
                 initial.replace_dir(root, fresh);
-                quick_checked = true;
+                quick_checked += 1;
             }
         }
     }
-    // 快照 + 增量重放完成就算追平磁盘现状；后台全量对账只做校验，不阻塞查询。
-    let caught_up = snapshot_at.is_some() || applied || quick_checked;
+    let complete = snapshot_at.is_some();
+    let caught_up = complete && startup_note.is_none();
     let shared = Shared {
         index: Arc::new(RwLock::new(initial)),
         cfg: Arc::new(RwLock::new(cfg.clone())),
         fresh: Arc::new(AtomicBool::new(caught_up)),
-        state: Arc::new(RwLock::new(if caught_up { "ready" } else { "building" }.into())),
+        state: Arc::new(RwLock::new(if complete { "ready" } else { "building" }.into())),
         last_reconcile: Arc::new(AtomicI64::new(snapshot_at.unwrap_or(0))),
         stop: Arc::new(AtomicBool::new(false)),
         collector_mode: Arc::new(RwLock::new("初始化中".into())),
@@ -651,7 +677,16 @@ pub fn start(cfg: Config) -> Result<String> {
         need_rescan: Arc::new(AtomicBool::new(false)),
         progress: crate::progress::Progress::new(),
         degraded_volumes: Arc::new(RwLock::new(Vec::new())),
+        first_index_ready: Arc::new(AtomicBool::new(complete)),
+        scan_lock: Arc::new(Mutex::new(())),
+        reconcile_low_priority: Arc::new(AtomicBool::new(false)),
+        collector_low_priority: Arc::new(AtomicBool::new(false)),
+        startup_quick_check_roots: quick_checked,
+        snapshot_extra_fields: Arc::new(AtomicBool::new(snapshot_has_extra)),
+        event_overflows: Default::default(), completed_reconciles: Default::default(),
+        record_lock: Default::default(),
     };
+    let mut listener = ipc::server(&cfg.socket_path)?;
     let bg = shared.clone();
     thread::spawn(move || reconcile_loop(bg));
     let poller = shared.clone();
@@ -659,7 +694,6 @@ pub fn start(cfg: Config) -> Result<String> {
     let excludes = cfg.excludes.clone();
     let native = cfg.native_collector;
     thread::spawn(move || collect_loop(poller, roots, excludes, native));
-    let mut listener = ipc::server(&cfg.socket_path)?;
     while !shared.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok(conn) => {

@@ -44,6 +44,7 @@ mod imp {
             .map_err(|e| AppError::new("PERMISSION_DENIED", format!("建不了本地通道：{}", e)))?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|e| AppError::new("PERMISSION_DENIED", format!("通道权限设不了：{}", e)))?;
+        l.set_nonblocking(true).map_err(|e| AppError::new("INTERNAL", e.to_string()))?;
         Ok(Server(l))
     }
 
@@ -89,8 +90,15 @@ mod imp {
 mod imp {
     use super::{take_line, Conn, Listen, Result};
     use crate::error::AppError;
+    use crate::platform::security::Security;
     use std::ffi::c_void;
     use std::io;
+
+    const DUPLEX: u32 = 3;
+    const FIRST_INSTANCE: u32 = 0x0008_0000;
+    const NONBLOCKING: u32 = 1;
+    const REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const CLIENT_IDENTIFICATION: u32 = 0x0011_0000;
 
     type Handle = *mut c_void;
 
@@ -99,9 +107,9 @@ mod imp {
             max_instances: u32, out_buf: u32, in_buf: u32, timeout: u32,
             sec: *mut c_void) -> Handle;
         fn ConnectNamedPipe(h: Handle, ov: *mut c_void) -> i32;
+        fn SetNamedPipeHandleState(h: Handle, mode: *const u32, count: *const u32, timeout: *const u32) -> i32;
         fn ReadFile(h: Handle, buf: *mut u8, n: u32, got: *mut u32, ov: *mut c_void) -> i32;
         fn WriteFile(h: Handle, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> i32;
-        fn DisconnectNamedPipe(h: Handle) -> i32;
         fn CloseHandle(h: Handle) -> i32;
         fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
             disp: u32, flags: u32, template: Handle) -> Handle;
@@ -121,25 +129,30 @@ mod imp {
 
     fn invalid(h: Handle) -> bool { h as isize == -1 }
 
-    pub struct Server { name: Vec<u16>, guard: Option<Handle> }
+    pub struct Server { name: Vec<u16>, guard: Option<Handle>, security: Security }
     pub struct Client { h: Handle, buf: Vec<u8> }
 
     unsafe impl Send for Client {}
 
-    fn first_instance(name: &[u16]) -> Option<Handle> {
+    fn instance(name: &[u16], security: &Security, first: bool) -> io::Result<Handle> {
+        let mut attrs = security.attributes();
+        let mode = DUPLEX | if first { FIRST_INSTANCE } else { 0 };
         let h = unsafe {
-            CreateNamedPipeW(name.as_ptr(), 3 | 0x00080000, 0, 16, 65536, 65536, 0,
-                std::ptr::null_mut())
+            CreateNamedPipeW(name.as_ptr(), mode, REJECT_REMOTE_CLIENTS | NONBLOCKING, 16, 65536, 65536, 0,
+                (&mut attrs as *mut crate::platform::security::Attributes).cast())
         };
-        if invalid(h) { None } else { Some(h) }
+        if invalid(h) { Err(io::Error::last_os_error()) } else { Ok(h) }
     }
 
     pub fn server(path: &str) -> Result<Server> {
         let name = pipe_name(path);
-        let guard = first_instance(&name).ok_or_else(|| {
-            AppError::new("INTERNAL", "本地通道已被占用，不接管")
+        let security = Security::user_only(false).map_err(|e| {
+            AppError::new("PERMISSION_DENIED", format!("不能设置本地通道权限：{e}"))
         })?;
-        Ok(Server { name, guard: Some(guard) })
+        let guard = instance(&name, &security, true).map_err(|e| {
+            AppError::new("PERMISSION_DENIED", format!("不能创建独占本地通道：{e}"))
+        })?;
+        Ok(Server { name, guard: Some(guard), security })
     }
 
     impl Drop for Server {
@@ -154,20 +167,21 @@ mod imp {
         fn accept(&mut self) -> io::Result<Box<dyn Conn>> {
             let h = match self.guard.take() {
                 Some(h) => h,
-                None => {
-                    let h = unsafe {
-                        CreateNamedPipeW(self.name.as_ptr(), 3, 0, 16, 65536, 65536, 0,
-                            std::ptr::null_mut())
-                    };
-                    if invalid(h) { return Err(io::Error::last_os_error()); }
-                    h
-                }
+                None => instance(&self.name, &self.security, false)?,
             };
             let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-            if ok == 0 && io::Error::last_os_error().raw_os_error() != Some(535) {
+            if ok == 0 {
                 let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(535) => {},
+                    Some(536) => { self.guard = Some(h); return Err(e); }
+                    _ => { unsafe { CloseHandle(h); } return Err(e); }
+                }
+            }
+            if unsafe { SetNamedPipeHandleState(h, &0, std::ptr::null(), std::ptr::null()) } == 0 {
+                let error = io::Error::last_os_error();
                 unsafe { CloseHandle(h); }
-                return Err(e);
+                return Err(error);
             }
             Ok(Box::new(Client { h, buf: Vec::new() }))
         }
@@ -178,7 +192,7 @@ mod imp {
         unsafe { WaitNamedPipeW(name.as_ptr(), 2000); }
         let h = unsafe {
             CreateFileW(name.as_ptr(), 0x80000000 | 0x40000000, 0,
-                std::ptr::null_mut(), 3, 0x80, std::ptr::null_mut())
+                std::ptr::null_mut(), 3, 0x80 | CLIENT_IDENTIFICATION, std::ptr::null_mut())
         };
         if invalid(h) {
             return Err(AppError::new(
@@ -233,10 +247,28 @@ mod imp {
 
     impl Drop for Client {
         fn drop(&mut self) {
-            unsafe {
-                DisconnectNamedPipe(self.h);
-                CloseHandle(self.h);
-            }
+            unsafe { CloseHandle(self.h); }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::platform::security::as_anonymous;
+
+        #[test]
+        fn windows_pipe_rejects_anonymous_and_accepts_owner() {
+            let path = format!("ipc-test-{}", std::process::id());
+            let mut listener = server(&path).unwrap();
+            assert!(server(&path).is_err());
+            let open_other = as_anonymous(|| client(&path));
+            assert!(open_other.is_err());
+            let mut sender = client(&path).unwrap();
+            let mut receiver = listener.accept().unwrap();
+            sender.write_line("hello").unwrap();
+            assert_eq!(receiver.read_line().unwrap().as_deref(), Some("hello"));
+            receiver.write_line("ok").unwrap();
+            assert_eq!(sender.read_line().unwrap().as_deref(), Some("ok"));
         }
     }
 }

@@ -42,6 +42,7 @@ impl Progress {
         }
     }
 
+    #[cfg(test)]
     pub fn add(&self, points: u64) {
         let prev = self.done.fetch_add(points, Ordering::Relaxed);
         if prev.saturating_add(points) >= FULL {
@@ -60,8 +61,18 @@ impl Progress {
         self.active.store(false, Ordering::Relaxed);
     }
 
+    pub fn fail(&self) {
+        self.set_stage("失败");
+        self.finished_at.store(now(), Ordering::Relaxed);
+        self.active.store(false, Ordering::Relaxed);
+    }
+
+    pub fn points(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+
     pub fn percent(&self) -> f64 {
-        self.done.load(Ordering::Relaxed) as f64 / 100.0
+        self.points() as f64 / 100.0
     }
 
     pub fn stage(&self) -> String {
@@ -74,6 +85,7 @@ impl Progress {
 
     pub fn elapsed_secs(&self) -> u64 {
         let start = self.started_at.load(Ordering::Relaxed);
+        if start == 0 { return 0; }
         let end = self.finished_at.load(Ordering::Relaxed);
         let at = if end > 0 { end } else { now() };
         (at - start).max(0) as u64

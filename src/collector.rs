@@ -25,7 +25,7 @@ pub fn dir_mtimes(roots: &[String], excludes: &[String]) -> Result<HashMap<Strin
         let rd = match fs::read_dir(&dir) { Ok(x) => x, Err(_) => continue };
         for item in rd.flatten() {
             let path = item.path();
-            if fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
+            if item.file_type().is_ok_and(|t| t.is_dir()) && !crate::reconcile::is_directory_link(&path) {
                 stack.push(path);
             }
         }

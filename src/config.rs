@@ -232,3 +232,25 @@ pub fn load(path: Option<&str>) -> Result<Config> {
     crate::data::ensure_state_dir(&cfg.state_dir)?;
     Ok(cfg)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_excludes_and_boolean_options_override_defaults() {
+        let mut cfg = Config::default();
+        apply_toml(&mut cfg, "[scope]\nexcludes = []\n[freshness]\nlow_priority = false\nquick_check_on_start = false\n[collection]\nindex_extra_fields = true\n").unwrap();
+        assert!(cfg.excludes.is_empty());
+        assert!(!cfg.low_priority && !cfg.quick_check_on_start && cfg.index_extra_fields);
+    }
+
+    #[test]
+    fn rejects_invalid_intervals_and_security_overrides() {
+        let mut cfg = Config::default();
+        assert_eq!(apply_toml(&mut cfg, "[freshness]\npoll_interval_secs = 0").unwrap_err().code,
+            "CONFIG_INVALID");
+        assert_eq!(apply_toml(&mut cfg, "[security]\nchannel_mode = 511").unwrap_err().code,
+            "CONFIG_UNSUPPORTED");
+    }
+}

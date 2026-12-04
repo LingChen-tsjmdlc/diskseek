@@ -113,36 +113,47 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
     } else {
         None
     };
-    let outcome = reconcile::full_scan(
-        &cfg.roots, &cfg.excludes, cfg.mft_first, Some(&prog));
-    if let Some(reason) = &outcome.as_ref().ok().and_then(|o| o.degraded_reason.as_ref()) {
-        eprintln!("首次扫描降级到遍历目录树：{}", reason);
-    }
-    let index = outcome?.index;
-    let count = index.entries.len();
-    index::snapshot::save(Path::new(&cfg.snapshot_path), &index)?;
-    prog.add(progress::WEIGHT_SAVE);
-    prog.finish();
+    let started = Instant::now();
+    let watermark = changes::last_seq(&cfg.service_record_path);
+    #[cfg(windows)]
+    let usn_before = platform::usn::current_usn(&cfg.roots).ok();
+    let outcome = reconcile::full_scan(&cfg.roots, &cfg.excludes, cfg.mft_first, Some(&prog))
+        .and_then(|out| {
+            let scan_ms = started.elapsed().as_millis();
+            let save_started = Instant::now();
+            if let Some(reason) = &out.degraded_reason {
+                eprintln!("首次扫描降级到遍历目录树：{}", reason);
+            }
+            prog.set_stage("写索引快照");
+            index::snapshot::save(Path::new(&cfg.snapshot_path), &out.index, cfg.index_extra_fields)?;
+            if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
+                eprintln!("build_timing_ms scan={scan_ms} snapshot={} total={}",
+                    save_started.elapsed().as_millis(), started.elapsed().as_millis());
+            }
+            Ok(out)
+        });
+    if outcome.is_ok() { prog.finish(); } else { prog.fail(); }
     // 写完快照、进度到 100.00% 之后才停打印线程，末尾一定有完整的一行。
     if let Some((handle, stop)) = reporter {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = handle.join();
     }
+    let out = outcome?;
     if !cfg.service_record_path.is_empty() {
-        let seq = changes::last_seq(&cfg.service_record_path);
-        let _ = changes::write_watermark(&cfg.state_dir, seq);
+        changes::write_watermark(&cfg.state_dir, watermark)?;
     }
     #[cfg(windows)]
     {
-        if let Ok(usn) = platform::usn::current_usn(&cfg.roots) {
-            let _ = platform::usn::write_cursor(&cfg.state_dir, usn);
-        }
+        if let Some(usn) = usn_before { platform::usn::write_cursor(&cfg.state_dir, usn)?; }
     }
     Ok(response(vec![
         ("ok", Json::B(true)),
         ("v", Json::U(1)),
         ("fresh", Json::B(true)),
-        ("file_count", Json::U(count as u64)),
+        ("file_count", Json::U(out.index.entries.len() as u64)),
+        ("index_source", Json::S(out.index_source.into())),
+        ("degraded_volumes", Json::A(out.degraded_volumes.into_iter().map(Json::S).collect())),
+        ("snapshot_extra_fields", Json::B(cfg.index_extra_fields)),
         ("config_path", Json::S(cfg.config_path.clone())),
         ("config_source", Json::S(cfg.config_source.clone())),
         ("overridden", overridden_json(cfg)),
@@ -152,7 +163,7 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
 fn local_search(cfg: &config::Config, base: &str, text: &str,
                 limit: Option<usize>, cursor: Option<&str>, case_sensitive: bool,
                 regex_mode: bool) -> Result<String> {
-    let (index, snapshot_at) = index::snapshot::load(Path::new(base))?;
+    let (index, snapshot_at, snapshot_has_extra) = index::snapshot::load(Path::new(base))?;
     let cap = limit.unwrap_or(cfg.default_limit);
     let pattern = if case_sensitive { text.to_string() } else { text.to_lowercase() };
     let compiled = if regex_mode {
@@ -171,7 +182,8 @@ fn local_search(cfg: &config::Config, base: &str, text: &str,
         index.search(crate::index::Index::literal_matcher(text, case_sensitive),
             cap, cursor, cfg.max_batch)
     };
-    let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e, cfg.index_extra_fields)).collect();
+    let items: Vec<Json> = page.iter().map(|e| index::entry_json(*e,
+        cfg.index_extra_fields && snapshot_has_extra)).collect();
     let mut fields = vec![
         ("ok".to_string(), Json::B(true)),
         ("v".to_string(), Json::U(1)),
@@ -258,6 +270,9 @@ fn daemon(cfg: &config::Config) -> Result<String> {
 
 fn run() -> Result<String> {
     let raw: Vec<String> = std::env::args().collect();
+    if raw.get(1).is_some_and(|v| v == "--version") {
+        return Ok(concat!("diskseek ", env!("CARGO_PKG_VERSION")).into());
+    }
     let action = raw.get(1)
         .ok_or_else(|| AppError::new(
             "INVALID_ARGUMENT", "要给出动作：build / serve / search / status / rescan / shutdown / bench / daemon"))?

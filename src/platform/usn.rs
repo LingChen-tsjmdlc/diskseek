@@ -8,10 +8,9 @@ type Handle = *mut c_void;
 
 const FSCTL_QUERY_USN_JOURNAL: u32 = 0x000900f4;
 const FSCTL_READ_USN_JOURNAL: u32 = 0x000900bb;
-const FSCTL_ENUM_USN_DATA: u32 = 0x000900b3;
 const REASON_MASK: u32 = 0xFFFFFFFF;
 const MAX_RECORDS: usize = 200_000;
-const USN_REASON_FILE_DELETE: u32 = 0x00000002;
+const USN_REASON_FILE_DELETE: u32 = 0x00000200;
 const USN_REASON_RENAME_OLD_NAME: u32 = 0x00001000;
 
 unsafe extern "system" {
@@ -21,6 +20,9 @@ unsafe extern "system" {
         output: *mut c_void, out_len: u32, returned: *mut u32,
         overlapped: *mut c_void) -> i32;
     fn CloseHandle(h: Handle) -> i32;
+    fn OpenFileById(volume: Handle, id: *const FileId, access: u32, share: u32,
+        security: *mut c_void, flags: u32) -> Handle;
+    fn GetFinalPathNameByHandleW(h: Handle, path: *mut u16, len: u32, flags: u32) -> u32;
     fn GetLastError() -> u32;
 }
 
@@ -32,10 +34,10 @@ fn ioctl(h: Handle, code: u32, input: &[u8], out: &mut [u8]) -> Result<usize> {
             std::ptr::null_mut())
     };
     if ok == 0 {
-        let code = unsafe { GetLastError() };
+        let error = unsafe { GetLastError() };
         return Err(AppError::new(
             "PERMISSION_DENIED",
-            format!("读不了磁盘持久变更流水，系统错误 {}（需要管理员权限，或该卷不是新技术文件系统）", code),
+            format!("读不了磁盘持久变更流水，系统错误 {}（需要管理员权限，或该卷不是新技术文件系统）", error),
         ));
     }
     Ok(returned as usize)
@@ -62,7 +64,9 @@ fn record(buf: &[u8], off: usize) -> Option<(usize, u64, u64, u32, String)> {
     let reason = u32_at(buf, off + 40);
     let name_len = u16_at(buf, off + 56) as usize;
     let name_off = u16_at(buf, off + 58) as usize;
-    if off + name_off + name_len > buf.len() { return None; }
+    if u16_at(buf, off + 4) != 2 || name_off < 60 || name_off + name_len > len || name_len % 2 != 0 {
+        return None;
+    }
     let units: Vec<u16> = buf[off + name_off..off + name_off + name_len]
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -98,49 +102,33 @@ fn volume_letter(roots: &[String]) -> String {
     "C".into()
 }
 
-fn build_frn_map(h: Handle) -> Result<HashMap<u64, (u64, String)>> {
-    let mut map = HashMap::new();
-    let mut start: u64 = 0;
-    let mut buf = vec![0u8; 512 * 1024];
-    loop {
-        let mut input = Vec::with_capacity(28);
-        input.extend_from_slice(&start.to_le_bytes());
-        input.extend_from_slice(&0u64.to_le_bytes());
-        input.extend_from_slice(&i64::MAX.to_le_bytes());
-        input.extend_from_slice(&2u16.to_le_bytes());
-        input.extend_from_slice(&2u16.to_le_bytes());
-        let n = ioctl(h, FSCTL_ENUM_USN_DATA, &input, &mut buf)?;
-        if n <= 8 { break; }
-        start = u64_at(&buf, 0);
-        let mut off = 8;
-        while let Some((len, frn, parent, _, name)) = record(&buf[..n], off) {
-            map.insert(frn, (parent, name));
-            off += len;
-            if len == 0 { break; }
-        }
-        if n < buf.len() { break; }
+#[repr(C)]
+struct FileId { size: u32, kind: u32, value: [u64; 2] }
+
+fn directory_by_id(volume: Handle, id: u64) -> Option<String> {
+    let id = FileId { size: size_of::<FileId>() as u32, kind: 0, value: [id, 0] };
+    let h = unsafe { OpenFileById(volume, &id, 0x80, 7, std::ptr::null_mut(), 0x0220_0000) };
+    if h as isize == -1 { return None; }
+    let mut path = vec![0u16; 512];
+    let mut n = unsafe { GetFinalPathNameByHandleW(h, path.as_mut_ptr(), path.len() as u32, 0) };
+    if n as usize >= path.len() {
+        path.resize(n as usize + 1, 0);
+        n = unsafe { GetFinalPathNameByHandleW(h, path.as_mut_ptr(), path.len() as u32, 0) };
     }
-    Ok(map)
+    unsafe { CloseHandle(h); }
+    if n == 0 || n as usize >= path.len() { return None; }
+    let path = String::from_utf16(&path[..n as usize]).ok()?;
+    let path = path.strip_prefix("\\\\?\\").unwrap_or(&path);
+    Some(path.replace('\\', "/"))
 }
 
-fn full_path(frn: u64, map: &HashMap<u64, (u64, String)>, volume: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut cur = frn;
-    for _ in 0..128 {
-        let (parent, name) = map.get(&cur)?;
-        parts.push(name.clone());
-        if *parent == cur || *parent == 0 { break; }
-        cur = *parent;
-    }
-    parts.reverse();
-    Some(format!("{}:/{}", volume, parts.join("/")))
-}
-
-fn parent_of(path: &str) -> String {
-    match path.rfind('/') {
-        Some(i) if i > 0 => path[..i].to_string(),
-        _ => path.to_string(),
-    }
+fn within_roots(dir: &str, roots: &[String]) -> bool {
+    let dir = dir.trim_end_matches('/').to_lowercase();
+    roots.iter().any(|root| {
+        let root = root.replace('\\', "/").to_lowercase();
+        let root = root.trim_end_matches('/');
+        dir == root || dir.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
+    })
 }
 
 pub fn cursor_path(state_dir: &str) -> String {
@@ -170,6 +158,9 @@ pub fn current_usn(roots: &[String]) -> Result<u64> {
 
 pub fn replay(roots: &[String], state_dir: &str) -> Result<Vec<Change>> {
     let volume = volume_letter(roots);
+    if roots.iter().any(|root| super::mft::volume_of(root).as_deref() != Some(volume.as_str())) {
+        return Err(AppError::new("NEED_FULL_RESCAN", "多个卷的变更流水需要全量重建"));
+    }
     let h = open_volume(&volume)?;
     let mut journal = vec![0u8; 56];
     let n = ioctl(h, FSCTL_QUERY_USN_JOURNAL, &[], &mut journal);
@@ -183,31 +174,33 @@ pub fn replay(roots: &[String], state_dir: &str) -> Result<Vec<Change>> {
     let stored = read_cursor(state_dir);
     if stored == 0 {
         unsafe { CloseHandle(h); }
-        let _ = write_cursor(state_dir, next_usn);
-        return Ok(Vec::new());
+        return Err(AppError::new("NEED_FULL_RESCAN", "还没有可用的磁盘变更游标"));
     }
-    let since = stored.max(first_usn).min(next_usn);
+    if stored < first_usn || stored > next_usn {
+        unsafe { CloseHandle(h); }
+        return Err(AppError::new("NEED_FULL_RESCAN", "磁盘变更日志不再保留上次记录，需要全量重建"));
+    }
+    let since = stored;
     if since >= next_usn {
         unsafe { CloseHandle(h); }
         return Ok(Vec::new());
     }
-    let frn_map = match build_frn_map(h) {
-        Ok(m) => m,
-        Err(e) => {
-            unsafe { CloseHandle(h); }
-            return Err(e);
-        }
-    };
-    let mut input = Vec::with_capacity(40);
+    let mut parents = HashMap::new();
+    let mut input = Vec::with_capacity(48);
     input.extend_from_slice(&since.to_le_bytes());
     input.extend_from_slice(&REASON_MASK.to_le_bytes());
     input.extend_from_slice(&0u32.to_le_bytes());
     input.extend_from_slice(&0u64.to_le_bytes());
     input.extend_from_slice(&0u64.to_le_bytes());
     input.extend_from_slice(&journal_id.to_le_bytes());
+    input.extend_from_slice(&2u16.to_le_bytes());
+    input.extend_from_slice(&2u16.to_le_bytes());
     let mut buf = vec![0u8; 1024 * 1024];
     let mut out = Vec::new();
     let mut latest = since;
+    let mut dirs = std::collections::HashSet::new();
+    let mut seen_records = 0;
+    let mut unresolved = 0;
     loop {
         let n = match ioctl(h, FSCTL_READ_USN_JOURNAL, &input, &mut buf) {
             Ok(n) => n,
@@ -217,29 +210,51 @@ pub fn replay(roots: &[String], state_dir: &str) -> Result<Vec<Change>> {
             }
         };
         if n <= 8 { break; }
-        latest = u64_at(&buf, 0);
+        let next = u64_at(&buf, 0);
+        if next <= latest { break; }
+        latest = next;
         let mut off = 8;
-        while let Some((len, frn, _, reason, name)) = record(&buf[..n], off) {
-            if let Some(path) = full_path(frn, &frn_map, &volume) {
-                if reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0 {
-                    out.push(Change::Remove(path));
-                } else if !name.is_empty() {
-                    out.push(Change::Upsert(parent_of(&path)));
+        while let Some((len, _, parent, reason, name)) = record(&buf[..n], off) {
+            seen_records += 1;
+            let dir = parents.entry(parent).or_insert_with(|| directory_by_id(h, parent));
+            if let Some(dir) = dir {
+                if !name.is_empty() && within_roots(dir, roots) {
+                    if reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0 {
+                        out.push(Change::Remove(format!("{}/{}", dir.trim_end_matches('/'), name)));
+                    } else {
+                        if dirs.insert(dir.clone()) { out.push(Change::Upsert(dir.clone())); }
+                    }
                 }
+            } else {
+                unresolved += 1;
             }
             off += len;
-            if len == 0 { break; }
             if out.len() >= MAX_RECORDS {
                 out.push(Change::Rescan);
                 break;
             }
         }
-        if n < 8 + 64 || out.len() >= MAX_RECORDS { break; }
+        if latest >= next_usn || out.len() >= MAX_RECORDS { break; }
         input[0..8].copy_from_slice(&latest.to_le_bytes());
     }
     unsafe { CloseHandle(h); }
-    if let Err(e) = write_cursor(state_dir, latest.max(next_usn)) {
-        return Err(e);
+    if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
+        eprintln!("usn_replay volume={volume} from={since} to={latest} head={next_usn} map={} records={seen_records} unresolved={unresolved} changes={}",
+            parents.len(), out.len());
     }
+    if unresolved != 0 { out.push(Change::Rescan); }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_scope_uses_component_boundaries() {
+        let roots = ["c:\\users\\Owner\\".to_string()];
+        assert!(within_roots("C:/Users/Owner/Desktop", &roots));
+        assert!(!within_roots("C:/Users/Owner2", &roots));
+        assert!(!within_roots("D:/Users/Owner/Desktop", &roots));
+    }
 }

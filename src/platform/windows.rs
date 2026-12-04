@@ -26,6 +26,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetCurrentThread() -> Handle;
     fn SetThreadPriority(h: Handle, priority: i32) -> i32;
+    fn GetThreadPriority(h: Handle) -> i32;
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -127,6 +128,19 @@ impl NativeCollector for WindowsCollector {
         while let Ok(ev) = self.rx.try_recv() {
             out.push(ev);
         }
+        Ok(coalesce_events(out))
+    }
+
+    fn name(&self) -> &'static str {
+        "Windows 读取目录变更接口（递归监视）"
+    }
+
+    fn degraded_reason(&self) -> Option<String> {
+        self.reason.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+fn coalesce_events(out: Vec<FsEvent>) -> Vec<FsEvent> {
         if out.len() > 2000 {
             // 事件风暴时按「受影响目录」去重，保留具体变化；只补一条重扫标记保证最终一致。
             let mut dirs: Vec<PathBuf> = Vec::new();
@@ -150,18 +164,9 @@ impl NativeCollector for WindowsCollector {
                 .map(FsEvent::Dirty)
                 .collect();
             merged.push(FsEvent::NeedFullRescan);
-            return Ok(merged);
+            return merged;
         }
-        Ok(out)
-    }
-
-    fn name(&self) -> &'static str {
-        "Windows 读取目录变更接口（递归监视）"
-    }
-
-    fn degraded_reason(&self) -> Option<String> {
-        self.reason.lock().ok().and_then(|g| g.clone())
-    }
+        out
 }
 
 pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
@@ -177,10 +182,23 @@ pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
     Ok(Box::new(WindowsCollector { rx, reason }))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_burst_requests_a_full_rescan() {
+        let path = PathBuf::from("C:/diskseek-probe/file.txt");
+        let events = (0..2001).map(|_| FsEvent::Created(path.clone())).collect();
+        let merged = coalesce_events(events);
+        assert!(matches!(merged.as_slice(), [FsEvent::Dirty(_), FsEvent::NeedFullRescan]));
+    }
+}
+
 // THREAD_PRIORITY_BELOW_NORMAL = -1；后台线程用它让出 CPU 给前台查询。
-pub fn lower_priority() {
+pub fn lower_priority() -> bool {
     unsafe {
         let h = GetCurrentThread();
-        SetThreadPriority(h, -1);
+        SetThreadPriority(h, -1) != 0 && GetThreadPriority(h) == -1
     }
 }

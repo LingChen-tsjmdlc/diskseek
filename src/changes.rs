@@ -95,11 +95,13 @@ pub fn append(path: &str, records: &[Change]) -> Result<u64> {
     let mut seq = last_seq(path);
     let mut f = OpenOptions::new().create(true).append(true).open(path)
         .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了变更记录：{}", e)))?;
+    let mut batch = Vec::new();
     for c in records {
         seq += 1;
-        writeln!(f, "{}", to_json(seq, c))
-            .map_err(|e| AppError::new("INTERNAL", format!("追加变更记录失败：{}", e)))?;
+        writeln!(batch, "{}", to_json(seq, c)).unwrap();
     }
+    f.write_all(&batch)
+        .map_err(|e| AppError::new("INTERNAL", format!("追加变更记录失败：{}", e)))?;
     f.flush().map_err(|e| AppError::new("INTERNAL", format!("刷变更记录失败：{}", e)))?;
     Ok(seq)
 }
@@ -173,9 +175,10 @@ pub fn apply(index: &mut Index, changes: &[Change], excludes: &[String]) -> Resu
     for c in changes {
         match c {
             Change::Upsert(dir) => {
-                if updates.contains_key(dir) { continue; }
+                if updates.contains_key(dir) || excludes.iter().any(|p| reconcile::glob_match(p, dir)) { continue; }
                 match reconcile::list_dir(dir, excludes) {
                     Ok(fresh) => { updates.insert(dir.clone(), fresh); }
+                    Err(_) if !std::path::Path::new(dir).exists() => {},
                     Err(_) => need_full = true,
                 }
             }

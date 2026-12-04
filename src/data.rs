@@ -67,43 +67,98 @@ pub fn config_path() -> Result<String> {
     Ok(root()?.join("config.toml").to_string_lossy().replace('\\', "/"))
 }
 
-fn tighten(path: &Path, mode: u32) {
+fn permission(path: &Path, e: std::io::Error) -> AppError {
+    AppError::new("PERMISSION_DENIED", format!("不能保护 {}：{}", path.display(), e))
+}
+
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return crate::platform::security::Security::user_only(true)?.create_dir(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(e) = builder.create(path) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e); }
+        }
+        if !fs::symlink_metadata(path)?.is_dir() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "数据目录不能指向链接"));
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+}
+
+fn private_file(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "配置必须是普通文件"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "配置不能指向链接"));
+        }
+        crate::platform::security::Security::user_only(false)?.protect_path(path)
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
     }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
 }
 
-// 首次运行把数据目录和默认配置一次建好；已有文件一律不覆盖。
 pub fn ensure() -> Result<()> {
+    use std::io::Write;
     let r = root()?;
-    fs::create_dir_all(&r)
-        .map_err(|e| AppError::new("PERMISSION_DENIED", format!("建不了 {}：{}", r.display(), e)))?;
-    tighten(&r, 0o700);
+    private_dir(&r).map_err(|e| permission(&r, e))?;
     for sub in ["index", "state"] {
         let d = r.join(sub);
-        fs::create_dir_all(&d)
-            .map_err(|e| AppError::new("PERMISSION_DENIED", format!("建不了 {}：{}", d.display(), e)))?;
-        tighten(&d, 0o700);
+        private_dir(&d).map_err(|e| permission(&d, e))?;
     }
     let p = r.join("config.toml");
-    if !p.exists() {
-        fs::write(&p, DEFAULT_CONFIG)
-            .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了默认配置：{}", e)))?;
-        tighten(&p, 0o600);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(())
+    match opts.open(&p) {
+        Ok(mut f) => f.write_all(DEFAULT_CONFIG.as_bytes()).map_err(|e| permission(&p, e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+        Err(e) => return Err(permission(&p, e)),
+    }
+    private_file(&p).map_err(|e| permission(&p, e))
 }
 
 pub fn ensure_state_dir(dir: &str) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|e| {
-        AppError::new("PERMISSION_DENIED", format!("建不了 {}：{}", dir, e))
-    })?;
-    tighten(std::path::Path::new(dir), 0o700);
-    Ok(())
+    let path = Path::new(dir);
+    if path == root()?.join("state") {
+        return private_dir(path).map_err(|e| permission(path, e));
+    }
+    fs::create_dir_all(path).map_err(|e| permission(path, e))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::platform::security::as_anonymous;
+
+    #[test]
+    fn windows_default_permissions_allow_only_owner() {
+        let dir = std::env::temp_dir().join(format!("diskseek-acl-test-{}", std::process::id()));
+        private_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        fs::write(&file, "private").unwrap();
+        private_file(&file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "private");
+        assert!(as_anonymous(|| fs::read(&file)).is_err());
+        assert!(as_anonymous(|| fs::OpenOptions::new().write(true).open(&file)).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 }
 
 // 命令行覆盖了快照位置时，把它的父目录建出来，避免写快照失败。
