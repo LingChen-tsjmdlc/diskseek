@@ -1,4 +1,6 @@
 pub mod snapshot;
+#[cfg(windows)]
+pub mod disk;
 
 use crate::json::Json;
 use crate::regex::Regex;
@@ -65,18 +67,38 @@ impl Index {
     where
         F: Fn(&str) -> bool,
     {
+        self.search_entries(|entry| matcher(&entry.name), limit, cursor, max_batch)
+    }
+
+    pub(crate) fn search_entries(
+        &self,
+        matcher: impl Fn(&Entry) -> bool,
+        limit: usize,
+        cursor: Option<&str>,
+        max_batch: usize,
+    ) -> (usize, Vec<&Entry>, Option<String>) {
         let cap = limit.min(max_batch);
         let mut page = Vec::new();
         let mut total = 0;
         let mut more = false;
         for e in &self.entries {
-            if !matcher(&e.name) { continue; }
+            if !matcher(e) { continue; }
             total += 1;
             if cursor.is_some_and(|c| e.path.as_str() <= c) { continue; }
             if page.len() < cap { page.push(e); } else { more = true; }
         }
         let next = if more { page.last().map(|e| e.path.clone()) } else { None };
         (total, page, next)
+    }
+
+    // Blank input is browsing, not a search that matches all entries.
+    pub fn browse(&self, limit: usize, cursor: Option<&str>, max_batch: usize)
+        -> (usize, Vec<&Entry>, Option<String>) {
+        let start = cursor.map_or(0, |path| self.entries.partition_point(|e| e.path.as_str() <= path));
+        let end = start.saturating_add(limit.min(max_batch)).min(self.entries.len());
+        let page = &self.entries[start..end];
+        let next = (end < self.entries.len()).then(|| page.last().map(|e| e.path.clone())).flatten();
+        (self.entries.len(), page.iter().collect(), next)
     }
 
     pub fn literal_matcher(text: &str, case_sensitive: bool) -> impl Fn(&str) -> bool {

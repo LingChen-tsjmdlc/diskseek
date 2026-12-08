@@ -146,11 +146,21 @@ fn mft_record_count(h: Handle) -> u64 {
 fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
     -> Result<(HashMap<u64, MftNode>, HashMap<u64, Vec<u64>>)>
 {
+    let mut map: HashMap<u64, MftNode> = HashMap::new();
+    let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+    enumerate_mft(h, progress, base, weight, |frn, parent, name, is_dir| {
+        map.insert(frn, MftNode { parent, name, is_dir });
+        children.entry(parent).or_default().push(frn);
+        Ok(())
+    })?;
+    Ok((map, children))
+}
+
+fn enumerate_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64,
+                 mut emit: impl FnMut(u64,u64,String,bool) -> Result<()>) -> Result<()> {
     let mut journal = vec![0u8; 56];
     ioctl(h, FSCTL_QUERY_USN_JOURNAL, &mut [], &mut journal, false)?;
     let high_usn = i64::MAX;
-    let mut map: HashMap<u64, MftNode> = HashMap::new();
-    let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut start: u64 = 0;
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let total_records = mft_record_count(h);
@@ -179,12 +189,7 @@ fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
-                map.insert(frn, MftNode {
-                    parent,
-                    name: String::from_utf16_lossy(&units),
-                    is_dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
-                });
-                children.entry(parent).or_default().push(frn);
+                emit(frn, parent, String::from_utf16_lossy(&units), attrs & FILE_ATTRIBUTE_DIRECTORY != 0)?;
             }
             seen += 1;
             off += len;
@@ -201,8 +206,37 @@ fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
     if let Some(p) = progress {
         p.set_points(base + weight);
     }
-    Ok((map, children))
+    Ok(())
 }
+
+pub(crate) fn stream_records(letter: &str, mut emit: impl FnMut(u64,u64,String,bool) -> Result<()>) -> Result<()> {
+    if !is_ntfs(letter) { return Err(AppError::new("PERMISSION_DENIED", format!("{letter}: 不是 NTFS"))); }
+    let h = open_volume(letter)?;
+    let out = enumerate_mft(h, None, 0, 0, &mut emit);
+    unsafe { CloseHandle(h); }
+    out
+}
+
+pub(crate) fn stream_stat(path: &str, is_dir: bool) -> Option<(u64,i64)> { stat_path(path, is_dir).ok() }
+
+/// On Windows ReadDir already carries NTFS metadata. Keep only one directory's
+/// lookups, with a byte cap; if it is too large, query individual entries.
+pub(crate) fn bounded_directory_attributes(parent: &str) -> HashMap<String,(bool,u64,i64)> {
+    let path = crate::reconcile::directory_path(parent);
+    let Ok(dir)=std::fs::read_dir(path) else { return HashMap::new(); };
+    let mut out=HashMap::new();
+    let mut bytes=0usize;
+    for item in dir.flatten() {
+        let Ok(name)=item.file_name().into_string() else { continue; };
+        bytes+=64+name.capacity();
+        if bytes>512*1024 { return HashMap::new(); }
+        let Ok(meta)=item.metadata() else { continue; };
+        if meta.file_attributes() & 0x400 != 0 { continue; }
+        out.insert(name,(meta.is_dir(),if meta.is_dir(){0}else{meta.file_size()},filetime_to_unix(meta.last_write_time())));
+    }
+    out
+}
+
 
 fn full_path(frn: u64, map: &HashMap<u64, MftNode>, letter: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();

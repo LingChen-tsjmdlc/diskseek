@@ -1,17 +1,6 @@
-mod changes;
-mod collector;
-mod config;
-mod data;
-mod error;
-mod event;
-mod index;
-mod ipc;
-mod json;
-mod platform;
-mod progress;
-mod reconcile;
-mod regex;
-mod serve;
+use diskseek::{changes, collector, config, error, index, json, progress, reconcile, regex, serve};
+#[cfg(any(windows, target_os = "linux"))]
+use diskseek::platform;
 
 use error::{AppError, Result};
 use json::Json;
@@ -28,9 +17,9 @@ struct Args {
 fn parse_args(parts: &[String]) -> Result<Args> {
     let valued = [
         "config", "root", "out", "snapshot", "socket", "exclude",
-        "text", "limit", "cursor", "from-snapshot",
+        "text", "limit", "cursor", "from-snapshot", "legacy-base", "compact-from", "index-dir",
     ];
-    let known_flags = ["case-sensitive", "regex", "require-fresh", "no-elevate", "elevated"];
+    let known_flags = ["case-sensitive", "regex", "require-fresh", "no-elevate", "elevated", "mft-stream"];
     let mut values: HashMap<String, Vec<String>> = HashMap::new();
     let mut flags = Vec::new();
     let mut i = 0;
@@ -293,6 +282,68 @@ fn daemon(cfg: &config::Config) -> Result<String> {
     }
 }
 
+#[cfg(windows)]
+fn index_lab(args: &Args) -> Result<String> {
+    use index::disk::{DiskIndex, Query, build_mft, build_walk, compact, import_snapshot};
+    let arg = |name| args.values.get(name).and_then(|v| v.first()).map(String::as_str);
+    if let Some(input) = arg("compact-from") {
+        let dir = arg("out").ok_or_else(|| AppError::new("INVALID_ARGUMENT", "合并需要 --out 指定新目录"))?;
+        let started = Instant::now();
+        let out = compact(Path::new(input),Path::new(dir))?;
+        return Ok(response(vec![("entries",Json::U(out.count)),("database",Json::S(out.file.to_string_lossy().into_owned())),
+            ("elapsed_ms",Json::U(started.elapsed().as_millis() as u64))]));
+    }
+    if let Some(input) = arg("from-snapshot") {
+        let dir = arg("out").ok_or_else(|| AppError::new("INVALID_ARGUMENT", "迁移需要 --out 指定新目录"))?;
+        let started = Instant::now();
+        let out = import_snapshot(Path::new(input), Path::new(dir))?;
+        return Ok(response(vec![("entries",Json::U(out.count)),("database",Json::S(out.file.to_string_lossy().into_owned())),
+            ("elapsed_ms",Json::U(started.elapsed().as_millis() as u64))]));
+    }
+    if let Some(roots) = args.values.get("root") {
+        let dir = arg("out").ok_or_else(|| AppError::new("INVALID_ARGUMENT", "实验建索引需要 --out 指定新目录"))?;
+        let started = Instant::now();
+        let excludes = args.values.get("exclude").map(Vec::as_slice).unwrap_or_default();
+        let out = if args.flags.iter().any(|f| f == "mft-stream") {
+            build_mft(Path::new(dir), roots, excludes)?
+        } else { build_walk(Path::new(dir), roots, excludes)? };
+        return Ok(response(vec![("entries",Json::U(out.count)),("database",Json::S(out.file.to_string_lossy().into_owned())),
+            ("elapsed_ms",Json::U(started.elapsed().as_millis() as u64))]));
+    }
+    let open = Instant::now();
+    let legacy = arg("legacy-base").map(|p| index::snapshot::load(Path::new(p)).map(|(idx, _, _)| idx)).transpose()?;
+    let disk = if legacy.is_none() {
+        let input = arg("snapshot").ok_or_else(|| AppError::new("INVALID_ARGUMENT", "需要 --snapshot 指定实验数据库"))?;
+        Some(DiskIndex::open(Path::new(input))?)
+    } else { None };
+    let count = legacy.as_ref().map(|idx| idx.entries.len() as u64).or_else(|| disk.as_ref().map(|idx| idx.count)).unwrap();
+    let open_us = open.elapsed().as_micros() as u64;
+    let terms = args.values.get("text");
+    let mut times = Vec::new();
+    for text in terms.into_iter().flatten() {
+        let started = Instant::now();
+        let q = Query { text, cursor: arg("cursor"), limit: arg("limit").and_then(|v| v.parse().ok()).unwrap_or(200),
+            case_sensitive: args.flags.iter().any(|f| f == "case-sensitive"), regex: args.flags.iter().any(|f| f == "regex"), folder: None };
+        let (total, first, cursor) = if let Some(index) = &disk {
+            let page = index.search(&q)?;
+            (page.total, page.rows.first().map(|row| row.path.clone()), page.cursor)
+        } else {
+            let idx = legacy.as_ref().unwrap();
+            let (n, page, cursor) = if q.regex {
+                let re = regex::compile(&if q.case_sensitive { text.clone() } else { text.to_lowercase() })
+                    .map_err(|e| AppError::new("INVALID_ARGUMENT",e))?;
+                idx.search(|name| if q.case_sensitive { re.is_match(name) } else { re.is_match(&name.to_lowercase()) }, q.limit, q.cursor, 10_000)
+            } else if text.is_empty() { idx.browse(q.limit, q.cursor, 10_000) }
+            else { idx.search(index::Index::literal_matcher(text,q.case_sensitive), q.limit,q.cursor,10_000) };
+            (n as u64, page.first().map(|row| row.path.clone()), cursor)
+        };
+        times.push(Json::O(vec![("text".into(),Json::S(text.clone())),("query_us".into(),Json::U(started.elapsed().as_micros() as u64)),
+            ("total".into(),Json::U(total)),("first".into(), first.map_or(Json::Null,Json::S)),
+            ("cursor".into(),cursor.map_or(Json::Null,Json::S))]));
+    }
+    Ok(response(vec![("entries",Json::U(count)),("open_us",Json::U(open_us)),("queries",Json::A(times))]))
+}
+
 fn run() -> Result<String> {
     let raw: Vec<String> = std::env::args().collect();
     if raw.get(1).is_some_and(|v| v == "--version") {
@@ -303,6 +354,22 @@ fn run() -> Result<String> {
             "INVALID_ARGUMENT", "要给出动作：build / serve / search / status / rescan / shutdown / bench / daemon"))?
         .clone();
     let args = parse_args(&raw[2..])?;
+    #[cfg(windows)]
+    if action == "index-lab" { return index_lab(&args); }
+    #[cfg(windows)]
+    if action == "serve-disk-preview" {
+        let get = |key| args.values.get(key).and_then(|v| v.first()).cloned();
+        let home = get("index-dir").map(std::path::PathBuf::from)
+            .ok_or_else(||AppError::new("INVALID_ARGUMENT","实验服务需要 --index-dir"))?;
+        let socket = get("socket").ok_or_else(||AppError::new("INVALID_ARGUMENT","实验服务需独立的 diskseek-preview- 通道"))?;
+        let snapshot = get("snapshot").unwrap_or_else(||home.join("no-legacy").to_string_lossy().into_owned());
+        let mut cfg=config::Config { state_dir:home.to_string_lossy().into_owned(), socket_path:socket,
+            snapshot_path:snapshot, service_record_path:String::new(), progress:false, ..config::Config::default() };
+        if let Some(roots)=args.values.get("root") {cfg.roots=roots.clone();}
+        if let Some(excludes)=args.values.get("exclude") {cfg.excludes=excludes.clone();}
+        cfg.mft_first=args.flags.iter().any(|f|f=="mft-stream");
+        return serve::start_disk_preview(cfg,home);
+    }
     let mut cfg = config::load(
         args.values.get("config").and_then(|v| v.first()).map(|s| s.as_str())
     )?;

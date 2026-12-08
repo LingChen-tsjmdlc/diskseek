@@ -12,6 +12,7 @@ const MAX_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Change {
     Upsert(String),
+    RefreshEntry(String),
     RefreshTree(String),
     Remove(String),
     Rescan,
@@ -49,6 +50,7 @@ pub fn from_event(ev: &FsEvent) -> Vec<Change> {
 fn to_json(seq: u64, c: &Change) -> String {
     let (op, path) = match c {
         Change::Upsert(p) => ("upsert", Some(p.as_str())),
+        Change::RefreshEntry(p) => ("refresh_entry", Some(p.as_str())),
         Change::RefreshTree(p) => ("refresh_tree", Some(p.as_str())),
         Change::Remove(p) => ("remove", Some(p.as_str())),
         Change::Rescan => ("rescan", None),
@@ -70,6 +72,7 @@ fn from_json(v: &Json) -> std::result::Result<(u64, Change), String> {
     let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
     match op {
         "upsert" if !path.is_empty() => Ok((seq, Change::Upsert(path))),
+        "refresh_entry" if !path.is_empty() => Ok((seq, Change::RefreshEntry(path))),
         "refresh_tree" if !path.is_empty() => Ok((seq, Change::RefreshTree(path))),
         "remove" if !path.is_empty() => Ok((seq, Change::Remove(path))),
         "rescan" => Ok((seq, Change::Rescan)),
@@ -221,8 +224,10 @@ pub(crate) fn prepare(changes: &[Change], excludes: &[String]) -> (Prepared, boo
     }
     for c in changes {
         match c {
-            Change::Upsert(dir) => {
-                let dir = crate::index::dir_key(dir);
+            Change::Upsert(path) | Change::RefreshEntry(path) => {
+                let dir = if matches!(c, Change::RefreshEntry(_)) {
+                    std::borrow::Cow::Owned(crate::index::dir_key(&parent_of(path)).into_owned())
+                } else { crate::index::dir_key(path) };
                 if updates.contains_key(&dir) || under_tree(&dir, &trees) || reconcile::excluded_path(&dir, excludes) { continue; }
                 match reconcile::list_dir(&dir, excludes) {
                     Ok(fresh) => { updates.insert(dir, fresh); }

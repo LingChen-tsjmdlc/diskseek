@@ -106,11 +106,16 @@ impl Security {
         Ok(())
     }
 
-    pub fn create_dir(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn create_new_dir(&self, path: &Path) -> io::Result<()> {
         let name = path_wide(path);
         let mut attrs = self.attributes();
-        if unsafe { CreateDirectoryW(name.as_ptr(), &mut attrs) } != 0 { return Ok(()); }
-        let error = io::Error::last_os_error();
+        if unsafe { CreateDirectoryW(name.as_ptr(), &mut attrs) } == 0 {
+            Err(io::Error::last_os_error())
+        } else { Ok(()) }
+    }
+
+    pub fn create_dir(&self, path: &Path) -> io::Result<()> {
+        let error = match self.create_new_dir(path) { Ok(()) => return Ok(()), Err(e) => e };
         if error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
         let meta = std::fs::symlink_metadata(path)?;
         use std::os::windows::fs::MetadataExt;

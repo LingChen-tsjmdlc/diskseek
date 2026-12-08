@@ -203,14 +203,19 @@ fn apply_toml(cfg: &mut Config, text: &str) -> Result<()> {
 }
 
 pub fn load(path: Option<&str>) -> Result<Config> {
+    if path.is_none() { crate::data::ensure()?; }
+    let cfg = load_readonly(path)?;
+    crate::data::ensure_parent(&cfg.snapshot_path)?;
+    crate::data::ensure_parent(&cfg.service_record_path)?;
+    crate::data::ensure_parent(&cfg.socket_path)?;
+    crate::data::ensure_state_dir(&cfg.state_dir)?;
+    Ok(cfg)
+}
+
+pub fn load_readonly(path: Option<&str>) -> Result<Config> {
     let mut cfg = Config::default();
     let default_path = crate::data::config_path()?;
-    let p = path.unwrap_or(&default_path).to_string();
-    // 默认配置不存在时自动建目录并写一份；显式 --config 指向的文件不存在则报错，不猜。
-    if path.is_none() {
-        crate::data::ensure()?;
-    }
-    cfg.config_path = crate::data::expand(&p)?;
+    cfg.config_path = crate::data::expand(path.unwrap_or(&default_path))?;
     if !Path::new(&cfg.config_path).exists() {
         if path.is_some() {
             return Err(AppError::new(
@@ -226,10 +231,6 @@ pub fn load(path: Option<&str>) -> Result<Config> {
     cfg.socket_path = crate::data::expand(&cfg.socket_path)?;
     cfg.service_record_path = crate::data::expand(&cfg.service_record_path)?;
     cfg.state_dir = crate::data::expand(&cfg.state_dir)?;
-    crate::data::ensure_parent(&cfg.snapshot_path)?;
-    crate::data::ensure_parent(&cfg.service_record_path)?;
-    crate::data::ensure_parent(&cfg.socket_path)?;
-    crate::data::ensure_state_dir(&cfg.state_dir)?;
     Ok(cfg)
 }
 

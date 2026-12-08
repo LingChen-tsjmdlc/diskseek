@@ -23,6 +23,7 @@ pub struct Regex {
     pieces: Vec<Piece>,
     anchored_start: bool,
     anchored_end: bool,
+    plain: Option<String>,
 }
 
 fn atom_matches(atom: &Atom, c: char) -> bool {
@@ -38,18 +39,17 @@ fn atom_matches(atom: &Atom, c: char) -> bool {
 
 impl Regex {
     pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let starts: Vec<usize> = if self.anchored_start {
-            vec![0]
-        } else {
-            (0..=chars.len()).collect()
-        };
-        for s in starts {
-            if self.matches_from(&chars, 0, s) {
-                return true;
-            }
+        if let Some(literal) = &self.plain {
+            return match (self.anchored_start, self.anchored_end) {
+                (true, true) => text == literal,
+                (true, false) => text.starts_with(literal),
+                (false, true) => text.ends_with(literal),
+                (false, false) => text.contains(literal),
+            };
         }
-        false
+        let chars: Vec<char> = text.chars().collect();
+        if self.anchored_start { return self.matches_from(&chars, 0, 0); }
+        (0..=chars.len()).any(|start| self.matches_from(&chars, 0, start))
     }
 
     fn matches_from(&self, chars: &[char], pi: usize, ci: usize) -> bool {
@@ -152,7 +152,11 @@ pub fn compile(pattern: &str) -> Result<Regex, String> {
         };
         pieces.push(Piece { atom, quant });
     }
-    Ok(Regex { pieces, anchored_start, anchored_end })
+    let plain = pieces.iter().map(|piece| match (&piece.atom, piece.quant) {
+        (Atom::Char(c), Quant::One) => Some(*c),
+        _ => None,
+    }).collect::<Option<String>>();
+    Ok(Regex { pieces, anchored_start, anchored_end, plain })
 }
 
 #[cfg(test)]

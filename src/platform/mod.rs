@@ -3,7 +3,7 @@ use crate::error::Result;
 use crate::event::FsEvent;
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 pub mod usn;
 #[cfg(windows)]

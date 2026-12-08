@@ -189,18 +189,25 @@ mod imp {
 
     pub fn client(path: &str) -> Result<Client> {
         let name = pipe_name(path);
-        unsafe { WaitNamedPipeW(name.as_ptr(), 2000); }
-        let h = unsafe {
+        let open = || unsafe {
             CreateFileW(name.as_ptr(), 0x80000000 | 0x40000000, 0,
                 std::ptr::null_mut(), 3, 0x80 | CLIENT_IDENTIFICATION, std::ptr::null_mut())
         };
+        let mut h = open();
         if invalid(h) {
-            // 5 是拒绝访问：服务在跑，但这个账户没被通道放行，不能说成没起来。
-            let denied = io::Error::last_os_error().raw_os_error() == Some(5);
-            return Err(if denied {
-                AppError::new("PERMISSION_DENIED", "没有权限连接本地通道，只能本人和系统账户连")
-            } else {
-                AppError::new("SERVICE_NOT_RUNNING", "连不上常驻服务，不会退回旧快照")
+            let mut error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(231) {
+                if unsafe { WaitNamedPipeW(name.as_ptr(), 2000) } != 0 {
+                    h = open();
+                    if !invalid(h) { return Ok(Client { h, buf: Vec::new() }); }
+                }
+                error = io::Error::last_os_error();
+            }
+            return Err(match error.raw_os_error() {
+                Some(5) => AppError::new("PERMISSION_DENIED", "没有权限连接本地通道，只能本人和系统账户连"),
+                Some(2 | 3) => AppError::new("SERVICE_NOT_RUNNING", "连不上常驻服务，不会退回旧快照"),
+                Some(121 | 231) => AppError::new("IPC_BUSY", "索引连接正在处理其他请求"),
+                _ => AppError::new("INTERNAL", format!("本地通道连接失败：{error}")),
             });
         }
         Ok(Client { h, buf: Vec::new() })

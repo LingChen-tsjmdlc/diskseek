@@ -11,6 +11,7 @@ fn unix_secs(t: SystemTime) -> i64 {
 }
 
 pub fn glob_match(pattern: &str, path: &str) -> bool {
+    if !pattern.contains('*') && !pattern.contains('\\') && !path.contains('\\') { return pattern==path; }
     if let Some(component) = pattern.strip_prefix("**/").and_then(|p| p.strip_suffix("/**")) {
         if !component.is_empty() && !component.contains(['/', '\\', '*']) {
             let mut parts = path.split(['/', '\\']).peekable();
@@ -55,6 +56,21 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 
 fn entry_from(path: &Path, parent_mtime: i64) -> Option<Entry> {
     entry_with_metadata(path, parent_mtime, &fs::metadata(path).ok()?)
+}
+
+#[cfg(windows)]
+pub(crate) fn refresh_entry(path: &str, extra: bool) -> Result<Option<Entry>> {
+    if path.rsplit('/').next().is_some_and(|name| name.starts_with('$')) { return Ok(None); }
+    let path = directory_path(path);
+    let cached = fs::symlink_metadata(&path);
+    let meta = match cached {
+        Ok(meta) if metadata_is_link(&meta) => fs::metadata(&path).unwrap_or(meta),
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error()==Some(267) => return Ok(None),
+        Err(e) => return Err(AppError::new("DISK_INDEX",format!("{}：{e}",path.display()))),
+    };
+    let parent_mtime = if extra { path.parent().and_then(|p| fs::metadata(p).ok()).and_then(|m|m.modified().ok()).map_or(0,unix_secs) } else { 0 };
+    Ok(entry_with_metadata(&path,parent_mtime,&meta).map(|mut entry| { if entry.is_dir {entry.size=0;} entry }))
 }
 
 fn entry_with_metadata(path: &Path, parent_mtime: i64, meta: &fs::Metadata) -> Option<Entry> {
@@ -202,6 +218,43 @@ fn walk_range(roots: &[String], excludes: &[String],
     Ok(index)
 }
 
+/// Streaming fallback used by the isolated disk experiment. Keep one directory
+/// iterator per depth rather than retaining the whole pending directory list.
+#[cfg(windows)]
+pub(crate) fn walk_stream(roots: &[String], excludes: &[String], mut put: impl FnMut(Entry) -> Result<()>) -> Result<()> {
+    fn open(dir: &Path) -> Result<(fs::ReadDir, i64)> {
+        let meta = fs::symlink_metadata(dir).map_err(|e| AppError::new("PERMISSION_DENIED", format!("{}：{e}",dir.display())))?;
+        if !meta.is_dir() || metadata_is_link(&meta) { return Err(AppError::new("INVALID_ARGUMENT","扫描根不能是目录链接")); }
+        fs::read_dir(dir).map(|rd| (rd, unix_secs(meta.modified().unwrap_or(UNIX_EPOCH))))
+            .map_err(|e| AppError::new("PERMISSION_DENIED", format!("{}：{e}",dir.display())))
+    }
+    for root in roots {
+        let normalized=crate::platform::usn::disk_path(root);
+        if excluded_path(&normalized,excludes) {continue;}
+        let mut stack = vec![open(&directory_path(root))?];
+        while let Some((rd, parent_mtime)) = stack.last_mut() {
+            let Some(item) = rd.next() else { stack.pop(); continue; };
+            let Ok(item) = item else { continue; };
+            let path = item.path();
+            let normalized = crate::platform::usn::disk_path(&path.to_string_lossy());
+            if normalized.rsplit('/').next().is_some_and(|name| name.starts_with('$')) || excludes.iter().any(|p|glob_match(p,&normalized)) {continue;}
+            let Ok(mut meta)=item.metadata() else {continue;};
+            let link=metadata_is_link(&meta);
+            if link {meta=fs::metadata(&path).unwrap_or(meta);}
+            let Some(mut entry)=entry_with_metadata(&path,*parent_mtime,&meta) else {continue;};
+            if entry.is_dir {entry.size=0;}
+            let descend=entry.is_dir && !link;
+            let mtime=entry.mtime;
+            put(entry)?;
+            if descend && let Ok(next)=fs::read_dir(&path) {
+                if stack.len() >= 1024 { return Err(AppError::new("DISK_INDEX", "目录层级超过索引上限")); }
+                stack.push((next,mtime));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn is_directory_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| metadata_is_link(&meta))
 }
@@ -270,16 +323,21 @@ pub fn refresh_tree(root: &str, excludes: &[String]) -> std::io::Result<Vec<Entr
 }
 
 pub fn list_dir(dir: &str, excludes: &[String]) -> std::result::Result<Vec<Entry>, String> {
+    let mut entries = Vec::new();
+    list_dir_stream(dir, excludes, |entry| { entries.push(entry); Ok(()) }).map_err(|e|e.message)?;
+    Ok(entries)
+}
+
+pub(crate) fn list_dir_stream(dir: &str, excludes: &[String], mut put: impl FnMut(Entry)->Result<()>) -> Result<()> {
     let p = directory_path(dir);
     let p = p.as_path();
     let parent_mtime = unix_secs(
         fs::metadata(p)
-            .map_err(|e| format!("列不了 {}：{}", dir, e))?
+            .map_err(|e| AppError::new("PERMISSION_DENIED",format!("列不了 {}：{}", dir, e)))?
             .modified()
             .unwrap_or(SystemTime::UNIX_EPOCH),
     );
-    let rd = fs::read_dir(p).map_err(|e| format!("列不了 {}：{}", dir, e))?;
-    let mut entries = Vec::new();
+    let rd = fs::read_dir(p).map_err(|e| AppError::new("PERMISSION_DENIED",format!("列不了 {}：{}", dir, e)))?;
     for item in rd.flatten() {
         let path = item.path();
         let path_str = path.to_string_lossy().replace('\\', "/");
@@ -292,9 +350,9 @@ pub fn list_dir(dir: &str, excludes: &[String]) -> std::result::Result<Vec<Entry
         };
         #[cfg(not(windows))]
         let entry = entry_from(&path, parent_mtime);
-        if let Some(e) = entry { entries.push(e); }
+        if let Some(e) = entry { put(e)?; }
     }
-    Ok(entries)
+    Ok(())
 }
 
 #[cfg(test)]

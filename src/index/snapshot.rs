@@ -38,7 +38,7 @@ impl Checkpoint {
         self.roots == cfg.roots && self.excludes == cfg.excludes && self.mft_first == cfg.mft_first
     }
 
-    fn encode(&self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let strings = |v: &[String]| Json::A(v.iter().cloned().map(Json::S).collect());
         Json::O(vec![
             ("roots".into(), strings(&self.roots)), ("excludes".into(), strings(&self.excludes)),
@@ -49,7 +49,7 @@ impl Checkpoint {
         ]).text()
     }
 
-    fn decode(data: &[u8]) -> Option<Self> {
+    pub(crate) fn decode(data: &[u8]) -> Option<Self> {
         let v = json::parse(std::str::from_utf8(data).ok()?).ok()?;
         let strings = |key| match v.get(key)? {
             Json::A(xs) => xs.iter().map(|x| x.as_str().map(str::to_owned)).collect(),
@@ -96,7 +96,7 @@ fn corrupt(why: &str) -> AppError {
     AppError::new("SNAPSHOT_CORRUPT", why)
 }
 
-fn slot(base: &Path, which: &str) -> PathBuf {
+pub(crate) fn slot(base: &Path, which: &str) -> PathBuf {
     let mut os = base.as_os_str().to_os_string();
     os.push(".");
     os.push(which);
@@ -274,6 +274,61 @@ pub fn load_with_checkpoint(base: &Path) -> Result<Loaded> {
         }
     }
     Err(error)
+}
+
+/// Read a legacy snapshot sequentially. The caller must stage its writes and
+/// publish them only after this returns: the checksum is verified last.
+#[cfg(windows)]
+pub(crate) fn stream_file(path: &Path, mut visit: impl FnMut(Entry) -> Result<()>)
+    -> Result<(i64, bool, Option<Checkpoint>)> {
+    use std::io::{BufReader, Read};
+    let file = fs::File::open(path).map_err(|e| AppError::new("SNAPSHOT_MISSING", e.to_string()))?;
+    let meta = file.metadata().map_err(|e| corrupt(&e.to_string()))?;
+    let mut body_left = meta.len().checked_sub(8).ok_or_else(|| corrupt("快照过短"))?;
+    let mut src = BufReader::with_capacity(1024 * 1024, file);
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut take = |out: &mut [u8]| -> Result<()> {
+        body_left = body_left.checked_sub(out.len() as u64).ok_or_else(|| corrupt("快照被截断"))?;
+        src.read_exact(out).map_err(|e| corrupt(&e.to_string()))?;
+        for &byte in out.iter() { hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3); }
+        Ok(())
+    };
+    let mut header = [0_u8; 20];
+    take(&mut header)?;
+    if &header[..8] != MAGIC { return Err(corrupt("快照标识不匹配")); }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let count = u64::from_le_bytes(header[12..20].try_into().unwrap());
+    if count > (meta.len() - 20) / 21 { return Err(corrupt("条目数量超出文件大小")); }
+    let extra = match version {
+        1 => true,
+        2 | VERSION => { let mut flags = [0]; take(&mut flags)?; if flags[0] > 1 { return Err(corrupt("快照标志无效")); } flags[0] != 0 },
+        _ => return Err(corrupt("快照版本不兼容")),
+    };
+    let checkpoint = if version == VERSION {
+        let mut len = [0; 4]; take(&mut len)?;
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_METADATA { return Err(corrupt("快照附加信息过大")); }
+        let mut data = vec![0; len]; take(&mut data)?;
+        Some(Checkpoint::decode(&data).ok_or_else(|| corrupt("快照附加信息无效"))?)
+    } else { None };
+    let mut path = Vec::new();
+    for _ in 0..count {
+        let mut len = [0; 4]; take(&mut len)?;
+        let len = u32::from_le_bytes(len) as usize;
+        if len > 256 * 1024 { return Err(corrupt("路径过长")); }
+        path.resize(len, 0); take(&mut path)?;
+        let mut data = [0; 25]; take(&mut data[..if extra {25} else {17}])?;
+        let path = std::str::from_utf8(&path).map_err(|_| corrupt("路径不是有效 UTF-8"))?;
+        visit(Entry { path: path.into(), name: path.rsplit(['/', '\\']).next().unwrap_or("").into(),
+            is_dir: data[0] == 1, size: u64::from_le_bytes(data[1..9].try_into().unwrap()),
+            mtime: i64::from_le_bytes(data[9..17].try_into().unwrap()),
+            parent_mtime: i64::from_le_bytes(data[17..25].try_into().unwrap()) })?;
+    }
+    if body_left != 0 { return Err(corrupt("快照末尾有多余数据")); }
+    let mut tail = [0; 8]; src.read_exact(&mut tail).map_err(|e| corrupt(&e.to_string()))?;
+    if u64::from_le_bytes(tail) != hash { return Err(corrupt("快照校验和不匹配")); }
+    let at = meta.modified().unwrap_or(UNIX_EPOCH).duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    Ok((at, extra, checkpoint))
 }
 
 #[cfg(test)]

@@ -217,6 +217,17 @@ fn validate_position(saved: &JournalPosition, head: &JournalPosition, first: u64
 
 pub fn replay(volume: &str, roots: &[String], saved: &JournalPosition, progress: &Progress,
               base: u64, weight: u64) -> Result<(Vec<Change>, JournalPosition)> {
+    replay_with_limits(volume,roots,saved,progress,base,weight,MAX_RAW_RECORDS,MAX_RECORDS,&mut |_|None,&mut |_|Ok(None))
+}
+
+pub(crate) fn replay_bounded(volume: &str, roots: &[String], saved: &JournalPosition, progress: &Progress,
+    lookup:&mut dyn FnMut(u64)->Option<String>, indexed:&mut dyn FnMut(&str)->Result<Option<Vec<String>>>) -> Result<(Vec<Change>, JournalPosition)> {
+    replay_with_limits(volume,roots,saved,progress,0,0,60_000,180_000,lookup,indexed)
+}
+
+fn replay_with_limits(volume: &str, roots: &[String], saved: &JournalPosition, progress: &Progress,
+    base:u64, weight:u64, raw_limit:usize, change_limit:usize,
+    lookup:&mut dyn FnMut(u64)->Option<String>, indexed:&mut dyn FnMut(&str)->Result<Option<Vec<String>>>) -> Result<(Vec<Change>, JournalPosition)> {
     let id = volume_id(volume)?;
     let handle = Volume(open_volume(&id)?);
     let h = handle.0;
@@ -237,6 +248,8 @@ pub fn replay(volume: &str, roots: &[String], saved: &JournalPosition, progress:
     input.extend_from_slice(&2u16.to_le_bytes());
     let mut buf = vec![0u8; 1024 * 1024];
     let mut raw: Vec<Record> = Vec::new();
+    let mut raw_bytes=0usize;
+    let mut batch_done=false;
     let mut latest = since;
     let mut overflow = false;
     let span = next_usn.saturating_sub(since);
@@ -254,37 +267,88 @@ pub fn replay(volume: &str, roots: &[String], saved: &JournalPosition, progress:
             if u64_at(&buf, off + 24) >= next_usn { break; }
             if !name.is_empty() {
                 let is_dir = u32_at(&buf, off + 52) & 0x10 != 0;
+                raw_bytes+=std::mem::size_of::<Record>()+name.capacity();
                 raw.push(Record { frn, parent, reason, is_dir, name });
             }
             off += len;
-            if raw.len() >= MAX_RAW_RECORDS {
-                overflow = true;
+            if raw.len() >= raw_limit || (raw_limit < MAX_RAW_RECORDS && raw_bytes>=12*1024*1024) {
+                batch_done=true;
+                if raw_limit < MAX_RAW_RECORDS {
+                    // Stop after the record just consumed. The next call starts
+                    // at the first unread record, not the end of this IO buffer.
+                    latest = if off + 32 <= n { u64_at(&buf,off+24).min(next_usn) } else { latest };
+                } else { overflow = true; }
                 break;
             }
         }
         progress.set_points(base + scaled(latest - since, span, weight));
-        if overflow || latest >= next_usn { break; }
+        if batch_done || latest >= next_usn { break; }
         input[0..8].copy_from_slice(&latest.to_le_bytes());
     }
-    if overflow { return Err(rebuild("原始磁盘变更达到 100 万条")); }
+    if overflow { return Err(rebuild(&format!("原始磁盘变更达到本次 {} 条上限",raw_limit))); }
     // 本次重放里每个文件编号最后一次出现时的（父编号，名字），用来给已删目录补路径。
     let known: HashMap<u64, (u64, &str)> = raw.iter()
         .map(|r| (r.frn, (r.parent, r.name.as_str())))
         .collect();
     let mut cache: HashMap<u64, Option<String>> = HashMap::new();
-    let mut live = |id: u64| cache.entry(id)
-        .or_insert_with(|| directory_by_id(h, &position.volume_id, volume, id)).clone();
+    let mut cache_bytes = 0usize;
+    let mut live = |id: u64| {
+        if let Some(path) = cache.get(&id) { return path.clone(); }
+        let path = directory_by_id(h, &position.volume_id, volume, id);
+        if raw_limit < MAX_RAW_RECORDS {
+            cache_bytes += 64 + path.as_ref().map_or(0,String::capacity);
+            if cache_bytes>8*1024*1024 {
+                cache.clear();
+                cache_bytes=64+path.as_ref().map_or(0,String::capacity);
+            }
+        }
+        cache.insert(id,path.clone());
+        path
+    };
     let mut out = Vec::new();
     let mut paths = ChangePaths::default();
     let mut unresolved = 0;
     for r in &raw {
-        let Some(dir) = resolve_path(r.parent, &known, &mut live) else {
-            unresolved += 1;
+        // NTFS metadata has no user-visible path. The normal filtering check
+        // requires a parent path, so discard explicitly reserved names first.
+        if r.name.starts_with('$') { continue; }
+        let dir=resolve_path(r.parent, &known, &mut live).or_else(||lookup(r.parent));
+        let dir=dir.or_else(|| {
+            // A surviving file can identify its parent even if it cannot be opened by directory ID.
+            if raw_limit==MAX_RAW_RECORDS || r.reason & (USN_REASON_FILE_DELETE|USN_REASON_RENAME_OLD_NAME)!=0 {return None;}
+            let path=live(r.frn)?;
+            let (parent,name)=path.rsplit_once('/')?;
+            (name==r.name).then(||parent.to_owned())
+        });
+        let Some(dir)=dir else {
+            // 非结构性记录只描述属性或内容变化，不会凭空新增/删除路径；
+            // 父目录已消失又无法按名定向核对时跳过，不该让整个卷重建。
+            let structural = r.reason & (USN_REASON_FILE_CREATE|USN_REASON_RENAME_NEW_NAME) != 0;
+            if raw_limit<MAX_RAW_RECORDS && !structural {
+                if let Some(candidates)=indexed(&r.name)? {
+                    for path in candidates {
+                        if r.is_dir && r.reason & (USN_REASON_FILE_DELETE|USN_REASON_RENAME_OLD_NAME)!=0 && paths.trees.insert(path.clone()) {
+                            out.push(Change::RefreshTree(path.clone()));
+                        }
+                        if paths.dirs.insert(path.clone()) {out.push(Change::RefreshEntry(path));}
+                    }
+                    if out.len()>change_limit {return Err(rebuild("路径补查达到本批上限"));}
+                }
+                continue;
+            }
+            if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
+                eprintln!("usn_unresolved volume={volume} frn={} parent={} reason={:#x} directory={}",r.frn,r.parent,r.reason,r.is_dir);
+            }
+            unresolved+=1;
             continue;
         };
-        collect_change(r, dir, roots, &mut paths, &mut out)?;
-        if out.len() >= MAX_RECORDS {
-            return Err(rebuild("待应用的磁盘变更达到 20 万条"));
+        if raw_limit < MAX_RAW_RECORDS {
+            collect_entry_change(r, dir, roots, &mut paths, &mut out)?;
+        } else {
+            collect_change(r, dir, roots, &mut paths, &mut out)?;
+        }
+        if out.len() > change_limit {
+            return Err(rebuild(&format!("待应用的磁盘变更达到本次 {} 条上限",change_limit)));
         }
     }
     if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
@@ -303,6 +367,24 @@ struct ChangePaths {
     dirs: HashSet<String>,
     removed: HashSet<String>,
     trees: HashSet<String>,
+}
+
+fn collect_entry_change(r: &Record, dir: String, roots: &[String], paths: &mut ChangePaths,
+                        out: &mut Vec<Change>) -> Result<()> {
+    if dir.split('/').any(|part| part.starts_with('$')) { return Ok(()); }
+    let full = format!("{}/{}", dir.trim_end_matches('/'), r.name);
+    let deleted = r.reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0;
+    let created = r.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME) != 0;
+    if r.is_dir && (deleted || created) && touches_root(&full, roots) {
+        return Err(rebuild("索引根目录或其上级发生变化"));
+    }
+    if !within_roots(&dir, roots) { return Ok(()); }
+    if deleted && paths.removed.insert(full.clone()) { out.push(Change::Remove(full.clone())); }
+    if paths.dirs.insert(full.clone()) { out.push(Change::RefreshEntry(full.clone())); }
+    if r.is_dir && (created || deleted) && paths.trees.insert(full.clone()) {
+        out.push(Change::RefreshTree(full));
+    }
+    Ok(())
 }
 
 fn collect_change(r: &Record, dir: String, roots: &[String], paths: &mut ChangePaths,
