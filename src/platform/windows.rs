@@ -14,7 +14,12 @@ const FILE_LIST_DIRECTORY: u32 = 0x0001;
 const FILE_SHARE: u32 = 0x00000007;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
+const ERROR_IO_PENDING: u32 = 997;
 const NOTIFY_FLAGS: u32 = 0x00000053;
+
+#[repr(C)]
+struct Overlapped { internal: usize, internal_high: usize, offset: u32, offset_high: u32, event: Handle }
 
 unsafe extern "system" {
     fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
@@ -22,6 +27,9 @@ unsafe extern "system" {
     fn ReadDirectoryChangesW(h: Handle, buf: *mut u8, len: u32, subtree: i32,
         flags: u32, returned: *mut u32, overlapped: *mut c_void,
         completion: *mut c_void) -> i32;
+    fn CreateEventW(sec: *mut c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+    fn ResetEvent(event: Handle) -> i32;
+    fn GetOverlappedResult(h: Handle, overlapped: *mut Overlapped, returned: *mut u32, wait: i32) -> i32;
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
     fn GetCurrentThread() -> Handle;
@@ -45,11 +53,11 @@ fn decode_name(buf: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn watch_root(root: String, tx: Sender<FsEvent>, reason: Arc<Mutex<Option<String>>>) {
+fn watch_root(root: String, tx: Sender<FsEvent>, reason: Arc<Mutex<Option<String>>>, ready: Sender<()>) {
     let name = wide(&root);
     let h = unsafe {
         CreateFileW(name.as_ptr(), FILE_LIST_DIRECTORY, FILE_SHARE,
-            std::ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
             std::ptr::null_mut())
     };
     if h as isize == -1 {
@@ -60,14 +68,27 @@ fn watch_root(root: String, tx: Sender<FsEvent>, reason: Arc<Mutex<Option<String
         let _ = tx.send(FsEvent::NeedFullRescan);
         return;
     }
-    // 主目录持续大量读写时 64KB 会频繁溢出，这里给到 1MB；真溢出仍会显式报「我漏了」。
+    let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        if let Ok(mut g) = reason.lock() { *g = Some(format!("无法初始化 {} 的目录监听", root)); }
+        let _ = tx.send(FsEvent::NeedFullRescan);
+        unsafe { CloseHandle(h); }
+        return;
+    }
+    let mut first = Some(ready);
     let mut buf = vec![0u8; 1024 * 1024];
     let mut pending_old: Option<String> = None;
     loop {
+        let mut request = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event };
         let mut returned: u32 = 0;
         let ok = unsafe {
-            ReadDirectoryChangesW(h, buf.as_mut_ptr(), buf.len() as u32, 1,
-                NOTIFY_FLAGS, &mut returned, std::ptr::null_mut(), std::ptr::null_mut())
+            ResetEvent(event);
+            let submitted = ReadDirectoryChangesW(h, buf.as_mut_ptr(), buf.len() as u32, 1,
+                NOTIFY_FLAGS, std::ptr::null_mut(), (&mut request as *mut Overlapped).cast(), std::ptr::null_mut());
+            if submitted != 0 || GetLastError() == ERROR_IO_PENDING {
+                if let Some(tx) = first.take() { let _ = tx.send(()); }
+                GetOverlappedResult(h, &mut request, &mut returned, 1)
+            } else { 0 }
         };
         if ok == 0 {
             let code = unsafe { GetLastError() };
@@ -113,7 +134,7 @@ fn watch_root(root: String, tx: Sender<FsEvent>, reason: Arc<Mutex<Option<String
             off += next;
         }
     }
-    unsafe { CloseHandle(h); }
+    unsafe { CloseHandle(event); CloseHandle(h); }
 }
 
 pub struct WindowsCollector {
@@ -171,12 +192,16 @@ fn coalesce_events(out: Vec<FsEvent>) -> Vec<FsEvent> {
 pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
     let (tx, rx) = mpsc::channel();
     let reason = Arc::new(Mutex::new(None));
+    let mut receivers = Vec::new();
     for root in &cfg.roots {
         let tx = tx.clone();
         let reason = Arc::clone(&reason);
         let root = root.clone();
-        thread::spawn(move || watch_root(root, tx, reason));
+        let (ready, receiver) = mpsc::channel();
+        receivers.push(receiver);
+        thread::spawn(move || watch_root(root, tx, reason, ready));
     }
+    for receiver in receivers { let _ = receiver.recv(); }
     drop(tx);
     Ok(Box::new(WindowsCollector { rx, reason }))
 }
@@ -184,6 +209,30 @@ pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_returns_after_the_first_watch_is_armed() {
+        let root = std::env::temp_dir().join(format!("diskseek-watch-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let cfg = Config { roots: vec![root.to_string_lossy().into_owned()], ..Config::default() };
+        let mut watch = create(&cfg).unwrap();
+        assert!(watch.degraded_reason().is_none());
+        let added = root.join("ready-probe.txt");
+        std::fs::write(&added, b"probe").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let observed = loop {
+            let events = watch.poll().unwrap();
+            if events.iter().any(|e| matches!(e, FsEvent::Created(path) if path.file_name() == added.file_name())) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline { break false; }
+            thread::yield_now();
+        };
+        drop(watch);
+        std::fs::remove_file(&added).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert!(observed);
+    }
 
     #[test]
     fn event_burst_requests_a_full_rescan() {

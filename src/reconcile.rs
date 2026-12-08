@@ -21,6 +21,11 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
             return false;
         }
     }
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        if !prefix.contains(['*', '\\']) && !path.contains('\\') {
+            return path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/'));
+        }
+    }
     let p: Vec<char> = pattern.replace('\\', "/").chars().collect();
     let s: Vec<char> = path.replace('\\', "/").chars().collect();
     fn m(p: &[char], s: &[char]) -> bool {
@@ -49,26 +54,21 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 fn entry_from(path: &Path, parent_mtime: i64) -> Option<Entry> {
-    let meta = fs::metadata(path).ok()?;
+    entry_with_metadata(path, parent_mtime, &fs::metadata(path).ok()?)
+}
+
+fn entry_with_metadata(path: &Path, parent_mtime: i64, meta: &fs::Metadata) -> Option<Entry> {
+    #[cfg(windows)]
+    let path_str = crate::platform::usn::disk_path(&path.to_string_lossy());
+    #[cfg(not(windows))]
     let path_str = path.to_string_lossy().replace('\\', "/");
     let is_dir = meta.is_dir();
     let name = path.file_name()?.to_string_lossy().to_string();
-    let dir_str = match path_str.rfind('/') {
-        Some(i) => path_str[..i].to_string(),
-        None => String::new(),
-    };
-    let ext = if is_dir {
-        String::new()
-    } else {
-        path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()
-    };
     let mtime = unix_secs(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
     Some(Entry {
         path: path_str,
         name,
-        dir: dir_str,
         is_dir,
-        ext,
         size: meta.len(),
         mtime,
         parent_mtime,
@@ -91,7 +91,12 @@ pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
     if let Some(p) = progress {
         p.start("准备扫描");
     }
-    const SCAN_POINTS: u64 = 10_000 - crate::progress::WEIGHT_SAVE;
+    full_scan_range(roots, excludes, mft_first, progress, low_priority, 0, 10_000 - crate::progress::WEIGHT_SAVE)
+}
+
+pub fn full_scan_range(roots: &[String], excludes: &[String], mft_first: bool,
+                       progress: Option<&crate::progress::Progress>, low_priority: bool,
+                       start: u64, weight: u64) -> Result<ScanOutcome> {
     #[cfg(windows)]
     if mft_first && !roots.is_empty() {
         use crate::platform::mft;
@@ -105,8 +110,8 @@ pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
         let mut reasons = Vec::new();
         let mut used_mft = false;
         for (i, (volume, paths)) in groups.into_iter().enumerate() {
-            let base = i as u64 * SCAN_POINTS / total;
-            let end = (i as u64 + 1) * SCAN_POINTS / total;
+            let base = start + i as u64 * weight / total;
+            let end = start + (i as u64 + 1) * weight / total;
             let label = volume.as_ref().map(|v| format!("{v}:"))
                 .unwrap_or_else(|| paths.join(", "));
             let result = match volume {
@@ -138,7 +143,7 @@ pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
     let _ = mft_first;
     if let Some(p) = progress { p.set_stage("遍历目录树"); }
     Ok(ScanOutcome {
-        index: walk(roots, excludes, progress)?,
+        index: walk_range(roots, excludes, progress, start, weight)?,
         index_source: "遍历目录树",
         degraded_reason: None,
         degraded_volumes: Vec::new(),
@@ -198,7 +203,10 @@ fn walk_range(roots: &[String], excludes: &[String],
 }
 
 pub fn is_directory_link(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else { return false; };
+    fs::symlink_metadata(path).is_ok_and(|meta| metadata_is_link(&meta))
+}
+
+fn metadata_is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -208,15 +216,62 @@ pub fn is_directory_link(path: &Path) -> bool {
     meta.file_type().is_symlink()
 }
 
+pub(crate) fn directory_path(dir: &str) -> PathBuf {
+    #[cfg(windows)]
+    if dir.len() == 2 && dir.ends_with(':') { return PathBuf::from(format!("{dir}/")); }
+    #[cfg(not(windows))]
+    if dir.is_empty() { return PathBuf::from("/"); }
+    PathBuf::from(dir)
+}
+
+// 与全量遍历一样：排除一个目录时，不再读取它下面的内容。
+pub fn excluded_path(path: &str, excludes: &[String]) -> bool {
+    let mut current = path;
+    loop {
+        if excludes.iter().any(|pattern| glob_match(pattern, current)) { return true; }
+        let Some(i) = current.rfind('/') else { return false; };
+        if i == 0 { return false; }
+        current = &current[..i];
+    }
+}
+
+pub fn refresh_tree(root: &str, excludes: &[String]) -> std::io::Result<Vec<Entry>> {
+    use std::io::ErrorKind::NotFound;
+    let mut stack = vec![directory_path(root)];
+    let mut found = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !meta.is_dir() || is_directory_link(&dir) { continue; }
+        let mtime = unix_secs(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for item in rd {
+            let item = item?;
+            let path = item.path();
+            let text = path.to_string_lossy().replace('\\', "/");
+            if excludes.iter().any(|p| glob_match(p, &text)) { continue; }
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.is_dir() { stack.push(path.clone()); }
+            if let Some(e) = entry_with_metadata(&path, mtime, &meta) { found.push(e); }
+        }
+    }
+    Ok(found)
+}
+
 pub fn list_dir(dir: &str, excludes: &[String]) -> std::result::Result<Vec<Entry>, String> {
-    #[cfg(windows)]
-    let drive_root;
-    #[cfg(windows)]
-    let dir = if dir.len() == 2 && dir.ends_with(':') {
-        drive_root = format!("{dir}/");
-        &drive_root
-    } else { dir };
-    let p = Path::new(dir);
+    let p = directory_path(dir);
+    let p = p.as_path();
     let parent_mtime = unix_secs(
         fs::metadata(p)
             .map_err(|e| format!("列不了 {}：{}", dir, e))?
@@ -229,9 +284,15 @@ pub fn list_dir(dir: &str, excludes: &[String]) -> std::result::Result<Vec<Entry
         let path = item.path();
         let path_str = path.to_string_lossy().replace('\\', "/");
         if excludes.iter().any(|p| glob_match(p, &path_str)) { continue; }
-        if let Some(e) = entry_from(&path, parent_mtime) {
-            entries.push(e);
-        }
+        #[cfg(windows)]
+        let entry = match item.metadata() {
+            // FindFirst/FindNext 已带普通文件属性，避免为每个子项重复打开路径。
+            Ok(meta) if !metadata_is_link(&meta) => entry_with_metadata(&path, parent_mtime, &meta),
+            _ => entry_from(&path, parent_mtime),
+        };
+        #[cfg(not(windows))]
+        let entry = entry_from(&path, parent_mtime);
+        if let Some(e) = entry { entries.push(e); }
     }
     Ok(entries)
 }

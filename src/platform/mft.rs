@@ -359,16 +359,7 @@ fn process_dirs(tasks: &[DirTask], map: &HashMap<u64, MftNode>,
             };
             out.entries.push(Entry {
                 name: node.name.clone(),
-                dir: task.path.clone(),
                 is_dir: node.is_dir,
-                ext: if node.is_dir {
-                    String::new()
-                } else {
-                    match node.name.rfind('.') {
-                        Some(i) if i > 0 => node.name[i + 1..].to_string(),
-                        _ => String::new(),
-                    }
-                },
                 size,
                 mtime,
                 parent_mtime: task.mtime,

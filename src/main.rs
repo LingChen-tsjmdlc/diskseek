@@ -30,7 +30,7 @@ fn parse_args(parts: &[String]) -> Result<Args> {
         "config", "root", "out", "snapshot", "socket", "exclude",
         "text", "limit", "cursor", "from-snapshot",
     ];
-    let known_flags = ["case-sensitive", "regex", "no-elevate", "elevated"];
+    let known_flags = ["case-sensitive", "regex", "require-fresh", "no-elevate", "elevated"];
     let mut values: HashMap<String, Vec<String>> = HashMap::new();
     let mut flags = Vec::new();
     let mut i = 0;
@@ -125,8 +125,10 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
     };
     let started = Instant::now();
     let watermark = changes::last_seq(&cfg.service_record_path);
+    #[allow(unused_mut)]
+    let mut checkpoint = index::snapshot::Checkpoint::for_config(cfg, watermark);
     #[cfg(windows)]
-    let usn_before = platform::usn::current_usn(&cfg.roots).ok();
+    { checkpoint.journals = platform::usn::capture(&cfg.roots); }
     let outcome = reconcile::full_scan(&cfg.roots, &cfg.excludes, cfg.mft_first, Some(&prog), cfg.low_priority)
         .and_then(|out| {
             let scan_ms = started.elapsed().as_millis();
@@ -135,7 +137,7 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
                 eprintln!("首次扫描降级到遍历目录树：{}", reason);
             }
             prog.set_stage("写索引快照");
-            index::snapshot::save(Path::new(&cfg.snapshot_path), &out.index, cfg.index_extra_fields)?;
+            index::snapshot::save(Path::new(&cfg.snapshot_path), &out.index, cfg.index_extra_fields, &checkpoint)?;
             if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
                 eprintln!("build_timing_ms scan={scan_ms} snapshot={} total={}",
                     save_started.elapsed().as_millis(), started.elapsed().as_millis());
@@ -149,13 +151,6 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
         let _ = handle.join();
     }
     let out = outcome?;
-    if !cfg.service_record_path.is_empty() {
-        changes::write_watermark(&cfg.state_dir, watermark)?;
-    }
-    #[cfg(windows)]
-    {
-        if let Some(usn) = usn_before { platform::usn::write_cursor(&cfg.state_dir, usn)?; }
-    }
     Ok(response(vec![
         ("ok", Json::B(true)),
         ("v", Json::U(1)),
@@ -222,11 +217,31 @@ fn search(cfg: &mut config::Config, args: &Args) -> Result<String> {
     let cursor = args.values.get("cursor").and_then(|v| v.first()).map(|s| s.as_str());
     let case_sensitive = args.flags.iter().any(|f| f == "case-sensitive") || cfg.case_sensitive;
     let regex_mode = args.flags.iter().any(|f| f == "regex");
+    let require_fresh = args.flags.iter().any(|f| f == "require-fresh");
 
     if let Some(base) = args.values.get("from-snapshot").and_then(|v| v.first()) {
+        if require_fresh {
+            return Err(AppError::new("INVALID_ARGUMENT", "旧快照不能用于 --require-fresh"));
+        }
         return local_search(cfg, base, &text, limit, cursor, case_sensitive, regex_mode);
     }
-    serve::remote_search(cfg, &text, limit, cursor, case_sensitive, regex_mode)
+    let response = serve::remote_search(cfg, &text, limit, cursor, case_sensitive, regex_mode, require_fresh)?;
+    if require_fresh {
+        let reply = json::parse(&response).map_err(|_| AppError::new("INTERNAL", "服务返回了无效的搜索响应"))?;
+        if reply.get("fresh").and_then(Json::as_bool) != Some(true) {
+            let message = reply.get("error").and_then(|e| e.get("message")).and_then(Json::as_str)
+                .unwrap_or("服务未返回已追平的搜索结果");
+            let code = match reply.get("error").and_then(|e| e.get("code")).and_then(Json::as_str) {
+                Some("INDEX_BUILDING") => "INDEX_BUILDING",
+                Some("INDEX_BUILD_FAILED") => "INDEX_BUILD_FAILED",
+                Some("INVALID_ARGUMENT") => "INVALID_ARGUMENT",
+                Some("INTERNAL") => "INTERNAL",
+                _ => "INDEX_NOT_FRESH",
+            };
+            return Err(AppError::new(code, message));
+        }
+    }
+    Ok(response)
 }
 
 fn bench(cfg: &mut config::Config, args: &Args) -> Result<String> {

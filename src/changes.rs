@@ -9,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Change {
     Upsert(String),
+    RefreshTree(String),
     Remove(String),
     Rescan,
 }
@@ -48,6 +49,7 @@ pub fn from_event(ev: &FsEvent) -> Vec<Change> {
 fn to_json(seq: u64, c: &Change) -> String {
     let (op, path) = match c {
         Change::Upsert(p) => ("upsert", Some(p.as_str())),
+        Change::RefreshTree(p) => ("refresh_tree", Some(p.as_str())),
         Change::Remove(p) => ("remove", Some(p.as_str())),
         Change::Rescan => ("rescan", None),
     };
@@ -68,6 +70,7 @@ fn from_json(v: &Json) -> std::result::Result<(u64, Change), String> {
     let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
     match op {
         "upsert" if !path.is_empty() => Ok((seq, Change::Upsert(path))),
+        "refresh_tree" if !path.is_empty() => Ok((seq, Change::RefreshTree(path))),
         "remove" if !path.is_empty() => Ok((seq, Change::Remove(path))),
         "rescan" => Ok((seq, Change::Rescan)),
         _ => Err("变更记录里这一行不认识".into()),
@@ -79,7 +82,7 @@ pub fn last_seq(path: &str) -> u64 {
     let mut last = 0;
     for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
         if let Ok(v) = json::parse(&line) {
-            if let Ok((seq, _)) = from_json(&v) { last = seq; }
+            if let Ok((seq, _)) = from_json(&v) { last = last.max(seq); }
         }
     }
     last
@@ -137,7 +140,8 @@ fn rotate(path: &str) -> Result<()> {
 pub fn load_since(path: &str, watermark: u64) -> Result<(Vec<Change>, u64)> {
     let f = match fs::File::open(path) {
         Ok(f) => f,
-        Err(_) => return Ok((Vec::new(), watermark)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), watermark)),
+        Err(e) => return Err(AppError::new("PERMISSION_DENIED", format!("读不了变更流水：{e}"))),
     };
     let mut out = Vec::new();
     let mut latest = watermark;
@@ -158,48 +162,87 @@ pub fn load_since(path: &str, watermark: u64) -> Result<(Vec<Change>, u64)> {
     Ok((out, latest))
 }
 
-pub fn watermark_path(state_dir: &str) -> String {
-    format!("{}/watermark", state_dir.trim_end_matches('/'))
+fn under_tree(path: &str, trees: &std::collections::HashSet<std::borrow::Cow<'_, str>>) -> bool {
+    let mut path = path;
+    loop {
+        if trees.contains(path) { return true; }
+        let Some((parent, _)) = path.rsplit_once('/') else { return false; };
+        path = parent;
+    }
 }
 
-pub fn read_watermark(state_dir: &str) -> u64 {
-    fs::read_to_string(watermark_path(state_dir))
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+#[derive(Default)]
+pub(crate) struct Prepared {
+    pub removes: Vec<String>,
+    pub dirs: Vec<(String, Vec<crate::index::Entry>)>,
+    pub trees: Vec<crate::index::Entry>,
 }
 
-pub fn write_watermark(state_dir: &str, seq: u64) -> Result<()> {
-    let path = watermark_path(state_dir);
-    fs::write(&path, seq.to_string())
-        .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了水位：{}", e)))?;
-    crate::data::protect_file(&path)
+impl Prepared {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.removes.extend(other.removes);
+        self.dirs.extend(other.dirs);
+        self.trees.extend(other.trees);
+    }
+
+    pub(crate) fn apply(self, index: &mut Index) {
+        index.apply_updates(&self.removes, self.dirs, self.trees);
+    }
 }
 
 pub fn apply(index: &mut Index, changes: &[Change], excludes: &[String]) -> Result<bool> {
+    let (prepared, need_full) = prepare(changes, excludes);
+    prepared.apply(index);
+    Ok(need_full)
+}
+
+pub(crate) fn prepare(changes: &[Change], excludes: &[String]) -> (Prepared, bool) {
     let mut need_full = false;
-    // 重放可能上千条，按目录去重后一次归并，避免每条都遍历整份索引。
-    let mut updates: std::collections::HashMap<String, Vec<crate::index::Entry>> =
-        std::collections::HashMap::new();
+    // 重放可能上千条，删除和目录更新都批量归并，避免每条都遍历整份索引。
+    let mut updates = std::collections::HashMap::new();
+    let trees: std::collections::HashSet<_> = changes.iter().filter_map(|c| {
+        if let Change::RefreshTree(path) = c { Some(crate::index::dir_key(path)) } else { None }
+    }).collect();
+    let mut removes = Vec::new();
+    let mut scanned = Vec::new();
+    for root in &trees {
+        if root.rsplit_once('/').is_some_and(|(parent, _)| under_tree(parent, &trees)) { continue; }
+        removes.push(root.to_string());
+        if reconcile::excluded_path(root, excludes) { continue; }
+        match reconcile::refresh_tree(root, excludes) {
+            Ok(entries) => scanned.extend(entries),
+            Err(e) => {
+                if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
+                    eprintln!("refresh_tree_failed path={root:?} error={e}");
+                }
+                need_full = true;
+            }
+        }
+    }
     for c in changes {
         match c {
             Change::Upsert(dir) => {
-                if updates.contains_key(dir) || excludes.iter().any(|p| reconcile::glob_match(p, dir)) { continue; }
-                match reconcile::list_dir(dir, excludes) {
-                    Ok(fresh) => { updates.insert(dir.clone(), fresh); }
-                    Err(_) if !std::path::Path::new(dir).exists() => {},
-                    Err(_) => need_full = true,
+                let dir = crate::index::dir_key(dir);
+                if updates.contains_key(&dir) || under_tree(&dir, &trees) || reconcile::excluded_path(&dir, excludes) { continue; }
+                match reconcile::list_dir(&dir, excludes) {
+                    Ok(fresh) => { updates.insert(dir, fresh); }
+                    Err(_) if matches!(std::fs::metadata(reconcile::directory_path(&dir)), Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound) => {},
+                    Err(e) => {
+                        if std::env::var_os("DISKSEEK_SCAN_TIMING").is_some() {
+                            eprintln!("refresh_dir_failed path={dir:?} error={e}");
+                        }
+                        need_full = true;
+                    }
                 }
             }
-            Change::Remove(path) => index.remove_prefix(path),
+            Change::Remove(path) => removes.push(crate::index::dir_key(path).into_owned()),
+            Change::RefreshTree(_) => {},
             Change::Rescan => need_full = true,
         }
     }
-    if !updates.is_empty() {
-        let all: Vec<(String, Vec<crate::index::Entry>)> = updates.into_iter().collect();
-        index.replace_dirs(all);
-    }
-    Ok(need_full)
+    (Prepared { removes, dirs: updates.into_iter().map(|(dir, entries)| (dir.into_owned(), entries)).collect(),
+        trees: scanned }, need_full)
 }
 
 #[cfg(test)]
@@ -209,12 +252,9 @@ mod tests {
 
     fn entry(path: &str) -> Entry {
         let p = path.replace('\\', "/");
-        let (dir, name) = match p.rfind('/') {
-            Some(i) => (p[..i].to_string(), p[i + 1..].to_string()),
-            None => (String::new(), p.clone()),
-        };
+        let name = p.rsplit('/').next().unwrap_or("").to_owned();
         Entry {
-            path: p, name, dir, is_dir: false, ext: "txt".into(),
+            path: p, name, is_dir: false,
             size: 1, mtime: 1, parent_mtime: 1,
         }
     }
@@ -256,14 +296,32 @@ mod tests {
     }
 
     #[test]
-    fn append_load_watermark_roundtrip() {
+    fn refresh_moved_tree_replaces_old_prefix_and_reads_unchanged_children() {
+        let base = std::env::temp_dir().join(format!("diskseek-moved-tree-{}", std::process::id()));
+        let old = base.join("old");
+        let new = base.join("new");
+        fs::create_dir_all(old.join("nest")).unwrap();
+        fs::create_dir_all(old.join("skip")).unwrap();
+        fs::write(old.join("nest/unchanged.txt"), b"x").unwrap();
+        fs::write(old.join("skip/ignored.txt"), b"x").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+        let mut idx = reconcile::walk(&[text(&base)], &[], None).unwrap();
+        fs::rename(&old, &new).unwrap();
+        let changes = [Change::Remove(text(&old)), Change::Upsert(text(&base)),
+            Change::RefreshTree(text(&new)), Change::RefreshTree(text(&new.join("nest")))];
+        assert!(!apply(&mut idx, &changes, &[format!("{}/skip/**", text(&new))]).unwrap());
+        assert!(idx.entries.iter().any(|e| e.name == "new"));
+        assert_eq!(idx.entries.iter().filter(|e| e.name == "unchanged.txt").count(), 1);
+        assert!(!idx.entries.iter().any(|e| e.name == "ignored.txt" || e.path.starts_with(&text(&old))));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn append_and_load_after_watermark() {
         let dir = std::env::temp_dir().join(format!("diskseek-changes-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("records.log");
-        let state = dir.join("state");
-        let _ = fs::create_dir_all(&state);
         let path = path.to_string_lossy().to_string();
-        let state = state.to_string_lossy().to_string();
         let _ = fs::remove_file(&path);
 
         assert_eq!(last_seq(&path), 0);
@@ -280,13 +338,10 @@ mod tests {
         assert_eq!(latest, 3);
         assert_eq!(all[1], Change::Remove("/d/a.txt".into()));
 
-        write_watermark(&state, 2).unwrap();
-        assert_eq!(read_watermark(&state), 2);
-        let (rest, _) = load_since(&path, read_watermark(&state)).unwrap();
+        let (rest, _) = load_since(&path, 2).unwrap();
         assert_eq!(rest, vec![Change::Rescan]);
 
         let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(watermark_path(&state));
         let _ = fs::remove_dir_all(&dir);
     }
 

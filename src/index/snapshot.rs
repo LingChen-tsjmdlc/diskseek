@@ -1,13 +1,87 @@
 use crate::error::{AppError, Result};
 use crate::index::{Entry, Index};
+use crate::json::{self, Json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"DSKSNAP1";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const EXTRA_FIELDS: u8 = 1;
+const MAX_METADATA: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalPosition {
+    pub volume_id: String,
+    pub journal_id: u64,
+    pub next: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub roots: Vec<String>,
+    pub excludes: Vec<String>,
+    pub mft_first: bool,
+    pub watermark: u64,
+    pub journals: BTreeMap<String, JournalPosition>,
+}
+
+impl Checkpoint {
+    pub fn for_config(cfg: &crate::config::Config, watermark: u64) -> Self {
+        Self { roots: cfg.roots.clone(), excludes: cfg.excludes.clone(), mft_first: cfg.mft_first,
+            watermark, journals: BTreeMap::new() }
+    }
+
+    pub fn matches(&self, cfg: &crate::config::Config) -> bool {
+        self.roots == cfg.roots && self.excludes == cfg.excludes && self.mft_first == cfg.mft_first
+    }
+
+    fn encode(&self) -> String {
+        let strings = |v: &[String]| Json::A(v.iter().cloned().map(Json::S).collect());
+        Json::O(vec![
+            ("roots".into(), strings(&self.roots)), ("excludes".into(), strings(&self.excludes)),
+            ("mft_first".into(), Json::B(self.mft_first)), ("watermark".into(), Json::U(self.watermark)),
+            ("journals".into(), Json::O(self.journals.iter().map(|(drive, p)| {
+                (drive.clone(), Json::A(vec![Json::S(p.volume_id.clone()), Json::U(p.journal_id), Json::U(p.next)]))
+            }).collect())),
+        ]).text()
+    }
+
+    fn decode(data: &[u8]) -> Option<Self> {
+        let v = json::parse(std::str::from_utf8(data).ok()?).ok()?;
+        let strings = |key| match v.get(key)? {
+            Json::A(xs) => xs.iter().map(|x| x.as_str().map(str::to_owned)).collect(),
+            _ => None,
+        };
+        fn unsigned(v: &Json) -> Option<u64> {
+            match v { Json::U(n) => Some(*n), Json::I(n) => u64::try_from(*n).ok(), _ => None }
+        }
+        let Json::O(positions) = v.get("journals")? else { return None; };
+        let mut journals = BTreeMap::new();
+        for (drive, p) in positions {
+            let Json::A(parts) = p else { return None; };
+            let [volume_id, journal_id, next] = parts.as_slice() else { return None; };
+            if journals.insert(drive.clone(), JournalPosition { volume_id: volume_id.as_str()?.into(),
+                journal_id: unsigned(journal_id)?, next: unsigned(next)? }).is_some() { return None; }
+        }
+        Some(Self { roots: strings("roots")?, excludes: strings("excludes")?,
+            mft_first: v.get("mft_first")?.as_bool()?, watermark: unsigned(v.get("watermark")?)?, journals })
+    }
+}
+
+pub struct Loaded {
+    pub index: Index,
+    pub at: i64,
+    pub extra_fields: bool,
+    pub checkpoint: Option<Checkpoint>,
+    slot: &'static str,
+}
+
+impl Loaded {
+    pub fn next_slot(&self) -> &'static str { if self.slot == "a" { "b" } else { "a" } }
+}
 
 fn checksum(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -29,24 +103,16 @@ fn slot(base: &Path, which: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn split_path(path: &str) -> (String, String, String) {
-    let (dir, name) = match path.rfind(|c| c == '/' || c == '\\') {
-        Some(i) => (path[..i].to_string(), path[i + 1..].to_string()),
-        None => (String::new(), path.to_string()),
-    };
-    let ext = match name.rfind('.') {
-        Some(i) if i > 0 => name[i + 1..].to_string(),
-        _ => String::new(),
-    };
-    (name, dir, ext)
-}
-
-fn encode(index: &Index, extra_fields: bool) -> Vec<u8> {
+fn encode(index: &Index, extra_fields: bool, checkpoint: &Checkpoint) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
     buf.extend_from_slice(&(index.entries.len() as u64).to_le_bytes());
     buf.push(if extra_fields { EXTRA_FIELDS } else { 0 });
+    let metadata = checkpoint.encode();
+    if metadata.len() > MAX_METADATA { return Err(corrupt("快照附加信息过大")); }
+    buf.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
+    buf.extend_from_slice(metadata.as_bytes());
     for e in &index.entries {
         let p = e.path.as_bytes();
         buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
@@ -58,10 +124,10 @@ fn encode(index: &Index, extra_fields: bool) -> Vec<u8> {
     }
     let sum = checksum(&buf);
     buf.extend_from_slice(&sum.to_le_bytes());
-    buf
+    Ok(buf)
 }
 
-fn decode(data: &[u8]) -> Result<(Index, bool)> {
+fn decode(data: &[u8]) -> Result<(Index, bool, Option<Checkpoint>)> {
     if data.len() < 28 {
         return Err(corrupt("快照文件太短"));
     }
@@ -70,15 +136,41 @@ fn decode(data: &[u8]) -> Result<(Index, bool)> {
         return Err(corrupt("不是本项目的快照文件"));
     }
     let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    let (mut pos, extra_fields) = match version {
+    let (pos, extra_fields) = match version {
         1 => (20, true),
-        VERSION if body_end > 20 && data[20] & !EXTRA_FIELDS == 0 => (21, data[20] != 0),
+        2 | VERSION if body_end > 20 && data[20] & !EXTRA_FIELDS == 0 => (21, data[20] != 0),
         _ => return Err(corrupt("快照格式版本不兼容，需要全量重建")),
     };
     let stored = u64::from_le_bytes(data[body_end..].try_into().unwrap());
-    if checksum(&data[..body_end]) != stored {
-        return Err(corrupt("校验和不匹配，快照可能被外部改动"));
-    }
+    let body = &data[..body_end];
+    let verify = || checksum(body) == stored;
+    let parse = || decode_body(body, pos, version, extra_fields);
+    // 保持旧格式和校验规则不变；大快照让校验与条目解码并行。
+    let (valid, decoded) = if body.len() >= 32 * 1024 * 1024 {
+        std::thread::scope(|scope| {
+            let verified = std::thread::Builder::new().spawn_scoped(scope, verify);
+            let decoded = parse();
+            (verified.map_or_else(|_| verify(), |t| t.join().unwrap_or(false)), decoded)
+        })
+    } else {
+        (verify(), parse())
+    };
+    if !valid { return Err(corrupt("校验和不匹配，快照可能被外部改动")); }
+    decoded
+}
+
+fn decode_body(data: &[u8], mut pos: usize, version: u32, extra_fields: bool)
+    -> Result<(Index, bool, Option<Checkpoint>)> {
+    let body_end = data.len();
+    let checkpoint = if version == VERSION {
+        if body_end - pos < 4 { return Err(corrupt("快照附加信息被截断")); }
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if len > MAX_METADATA || len > body_end - pos { return Err(corrupt("快照附加信息长度无效")); }
+        let value = Checkpoint::decode(&data[pos..pos + len]).ok_or_else(|| corrupt("快照附加信息无效"))?;
+        pos += len;
+        Some(value)
+    } else { None };
     let count = u64::from_le_bytes(data[12..20].try_into().unwrap());
     let fixed = if extra_fields { 25 } else { 17 };
     if count > ((body_end - pos) / (4 + fixed)) as u64 { return Err(corrupt("条目数量超出文件大小")); }
@@ -104,43 +196,42 @@ fn decode(data: &[u8]) -> Result<(Index, bool)> {
             pos += 8;
             value
         } else { 0 };
-        let (name, dir, mut ext) = split_path(&path);
-        if is_dir { ext.clear(); }
-        entries.push(Entry { path, name, dir, is_dir, ext, size, mtime, parent_mtime });
+        let name = path.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
+        entries.push(Entry { path, name, is_dir, size, mtime, parent_mtime });
     }
     if pos != body_end { return Err(corrupt("快照末尾有多余数据")); }
-    Ok((Index { entries }, extra_fields))
+    super::dedup_sorted(&mut entries);
+    Ok((Index { entries }, extra_fields, checkpoint))
 }
 
-pub fn save(base: &Path, index: &Index, extra_fields: bool) -> Result<()> {
-    let a = slot(base, "a");
-    let b = slot(base, "b");
-    let target = match (a.exists(), b.exists()) {
-        (false, _) => a,
-        (true, false) => b,
-        (true, true) => {
-            let ta = fs::metadata(&a).and_then(|m| m.modified()).ok();
-            let tb = fs::metadata(&b).and_then(|m| m.modified()).ok();
-            if ta <= tb { a } else { b }
-        }
-    };
+pub fn save(base: &Path, index: &Index, extra_fields: bool, checkpoint: &Checkpoint) -> Result<()> {
+    save_to(base, index, extra_fields, checkpoint, None).map(|_| ())
+}
+
+pub fn save_to(base: &Path, index: &Index, extra_fields: bool, checkpoint: &Checkpoint,
+               next: Option<&'static str>) -> Result<&'static str> {
+    let data = encode_checkpoint(index, extra_fields, checkpoint)?;
+    save_encoded(base, &data, next)
+}
+
+pub(crate) fn encode_checkpoint(index: &Index, extra_fields: bool, checkpoint: &Checkpoint) -> Result<Vec<u8>> {
+    encode(index, extra_fields, checkpoint)
+}
+
+pub(crate) fn save_encoded(base: &Path, data: &[u8], next: Option<&'static str>) -> Result<&'static str> {
+    let next = next.unwrap_or_else(|| if modified_at(&slot(base, "a")) <= modified_at(&slot(base, "b")) { "a" } else { "b" });
+    let target = slot(base, next);
     let tmp = slot(base, "tmp");
-    let data = encode(index, extra_fields);
     let mut f = fs::File::create(&tmp)
         .map_err(|e| AppError::new("PERMISSION_DENIED", format!("写不了临时快照：{}", e)))?;
     // 临时文件里同样是整份清单，落盘前就上锁，别留可读窗口。
     crate::data::protect_file(&tmp.to_string_lossy())?;
-    f.write_all(&data)
+    f.write_all(data)
         .map_err(|e| corrupt(&format!("写快照失败：{}", e)))?;
     f.sync_all().map_err(|e| corrupt(&format!("刷盘失败：{}", e)))?;
     drop(f);
-    if target.exists() {
-        fs::remove_file(&target).map_err(|e| corrupt(&format!("替换旧快照失败：{}", e)))?;
-    }
-    fs::rename(&tmp, &target).map_err(|e| corrupt(&format!("快照改名失败：{}", e)))?;
-    // 快照里有全盘文件名，写到自定义路径时也要逐份上锁。
-    crate::data::protect_file(&target.to_string_lossy())?;
-    Ok(())
+    fs::rename(&tmp, &target).map_err(|e| corrupt(&format!("替换快照失败：{}", e)))?;
+    Ok(next)
 }
 
 fn modified_at(p: &Path) -> SystemTime {
@@ -148,12 +239,17 @@ fn modified_at(p: &Path) -> SystemTime {
 }
 
 pub fn load(base: &Path) -> Result<(Index, i64, bool)> {
+    let loaded = load_with_checkpoint(base)?;
+    Ok((loaded.index, loaded.at, loaded.extra_fields))
+}
+
+pub fn load_with_checkpoint(base: &Path) -> Result<Loaded> {
     let mut candidates: Vec<_> = Vec::new();
     let mut denied = false;
     for which in ["a", "b"] {
         let p = slot(base, which);
         match fs::metadata(&p) {
-            Ok(_) => candidates.push((modified_at(&p), p)),
+            Ok(_) => candidates.push((modified_at(&p), p, which)),
             // 存在但读不到（权限不足）要和「根本没有」分开报，否则会误导成没建过索引。
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
             Err(_) => {}
@@ -166,13 +262,13 @@ pub fn load(base: &Path) -> Result<(Index, i64, bool)> {
             AppError::new("SNAPSHOT_MISSING", "快照文件不存在")
         });
     }
-    candidates.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    candidates.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
     let mut error = corrupt("两份快照都校验失败或被外部改动");
-    for (at, p) in candidates {
+    for (at, p, which) in candidates {
         match fs::read(&p) {
-            Ok(data) => if let Ok((index, extra_fields)) = decode(&data) {
+            Ok(data) => if let Ok((index, extra_fields, checkpoint)) = decode(&data) {
                 let seconds = at.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                return Ok((index, seconds, extra_fields));
+                return Ok(Loaded { index, at: seconds, extra_fields, checkpoint, slot: which });
             },
             Err(e) => error = AppError::new("PERMISSION_DENIED", format!("读不了快照：{}", e)),
         }
@@ -187,15 +283,15 @@ mod tests {
     #[test]
     fn optional_field_changes_the_actual_snapshot() {
         let index = Index { entries: vec![Entry { path: "C:/demo.txt".into(),
-            name: "demo.txt".into(), dir: "C:".into(), is_dir: false, ext: "txt".into(),
+            name: "demo.txt".into(), is_dir: false,
             size: 42, mtime: 12, parent_mtime: 34 }] };
-        let mut full = encode(&index, true);
-        let compact = encode(&index, false);
+        let mut full = encode(&index, true, &Checkpoint::default()).unwrap();
+        let compact = encode(&index, false, &Checkpoint::default()).unwrap();
         assert_eq!(full.len() - compact.len(), 8);
-        let (read, extra) = decode(&full).unwrap();
+        let (read, extra, _) = decode(&full).unwrap();
         assert!(extra);
         assert_eq!(read.entries[0].parent_mtime, 34);
-        let (read, extra) = decode(&compact).unwrap();
+        let (read, extra, _) = decode(&compact).unwrap();
         assert!(!extra);
         assert_eq!(read.entries[0].size, 42);
         full[21] ^= 1;
@@ -203,12 +299,56 @@ mod tests {
     }
 
     #[test]
+    fn fallback_keeps_its_own_positions_and_survives_failed_save() {
+        let folder = std::env::temp_dir().join(format!("diskseek-checkpoint-test-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let base = folder.join("index.snap");
+        let index = Index { entries: Vec::new() };
+        let mut checkpoint = Checkpoint { roots: vec!["C:/a".into(), "D:/b".into()], watermark: 20,
+            ..Checkpoint::default() };
+        checkpoint.journals.insert("C".into(), JournalPosition { volume_id: "c".into(), journal_id: u64::MAX, next: 100 });
+        checkpoint.journals.insert("D".into(), JournalPosition { volume_id: "d".into(), journal_id: 2, next: 200 });
+        save_to(&base, &index, false, &checkpoint, Some("a")).unwrap();
+        let older = load_with_checkpoint(&base).unwrap();
+        assert_eq!(older.checkpoint.as_ref(), Some(&checkpoint));
+        checkpoint.journals.get_mut("D").unwrap().next = 201;
+        save_to(&base, &index, false, &checkpoint, Some("b")).unwrap();
+        fs::write(slot(&base, "b"), b"broken").unwrap();
+        let recovered = load_with_checkpoint(&base).unwrap();
+        assert_eq!(recovered.next_slot(), "b");
+        assert_eq!(recovered.checkpoint.as_ref(), older.checkpoint.as_ref());
+        fs::create_dir(slot(&base, "tmp")).unwrap();
+        assert!(save_to(&base, &index, false, &checkpoint, Some(recovered.next_slot())).is_err());
+        assert_eq!(load_with_checkpoint(&base).unwrap().checkpoint, older.checkpoint);
+        fs::remove_dir(slot(&base, "tmp")).unwrap();
+        save_to(&base, &index, false, &checkpoint, Some("b")).unwrap();
+        assert_eq!(decode(&fs::read(slot(&base, "b")).unwrap()).unwrap().2, Some(checkpoint));
+        fs::remove_file(slot(&base, "a")).unwrap();
+        fs::remove_file(slot(&base, "b")).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn loading_removes_exact_duplicates_and_keeps_latest_value() {
+        let entry = |size| Entry { path: "C:/root.txt".into(), name: "root.txt".into(),
+            is_dir: false, size, mtime: 0, parent_mtime: 0 };
+        let index = Index { entries: vec![entry(1), entry(2), entry(3)] };
+        let bytes = encode(&index, false, &Checkpoint::default()).unwrap();
+        let (loaded, _, _) = decode(&bytes).unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].size, 3);
+    }
+
+    #[test]
     fn old_snapshot_retains_extra_field() {
-        let mut old = encode(&Index { entries: Vec::new() }, true);
-        old[8..12].copy_from_slice(&1u32.to_le_bytes());
-        old.remove(20);
-        old.truncate(20);
-        old.extend_from_slice(&checksum(&old).to_le_bytes());
-        assert!(decode(&old).unwrap().1);
+        for version in [1u32, 2] {
+            let mut old = encode(&Index { entries: Vec::new() }, true, &Checkpoint::default()).unwrap();
+            old[8..12].copy_from_slice(&version.to_le_bytes());
+            old.truncate(if version == 1 { 20 } else { 21 });
+            old.extend_from_slice(&checksum(&old).to_le_bytes());
+            let (_, extra, checkpoint) = decode(&old).unwrap();
+            assert!(extra);
+            assert!(checkpoint.is_none());
+        }
     }
 }
