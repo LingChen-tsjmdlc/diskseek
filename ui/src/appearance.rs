@@ -4,6 +4,7 @@ use gpui_kit::{
     rgb,
 };
 
+/// 让界面配色跟随系统亮暗主题。
 pub fn sync(window: Option<&mut Window>, cx: &mut App) {
     let appearance = window
         .as_ref()
@@ -11,6 +12,7 @@ pub fn sync(window: Option<&mut Window>, cx: &mut App) {
     apply(appearance, cx);
 }
 
+/// 按指定主题应用配色。
 pub(crate) fn apply(appearance: WindowAppearance, cx: &mut App) {
     let dark = matches!(
         appearance,
@@ -65,15 +67,18 @@ struct Palette {
     danger: Hsla,
 }
 
+/// 给出搜索框背景色。
 pub fn search_fill(dark: bool) -> Hsla {
     rgb(if dark { 0x161d25 } else { 0xffffff }).into()
 }
 
+/// 给出强调色的淡背景。
 pub fn accent_wash(dark: bool) -> Hsla {
     rgb(if dark { 0x25423f } else { 0xe4f1ef }).into()
 }
 
 impl Palette {
+    /// 构造一组主题配色。
     fn new(dark: bool) -> Self {
         let colors = if dark {
             [
@@ -122,6 +127,7 @@ mod tests {
     use super::*;
     use gpui_kit::Rgba;
 
+    /// 计算颜色亮度。
     fn luminance(color: Hsla) -> f32 {
         let color = Rgba::from(color);
         let linear = |x: f32| {
@@ -135,6 +141,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证两种系统主题下文字可读。
     fn text_remains_readable_in_both_system_themes() {
         for dark in [false, true, false] {
             let colors = Palette::new(dark);

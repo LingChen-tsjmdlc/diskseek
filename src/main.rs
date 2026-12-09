@@ -14,6 +14,7 @@ struct Args {
     flags: Vec<String>,
 }
 
+/// 解析命令行参数为取值与开关。
 fn parse_args(parts: &[String]) -> Result<Args> {
     let valued = [
         "config", "root", "out", "snapshot", "socket", "exclude",
@@ -44,14 +45,17 @@ fn parse_args(parts: &[String]) -> Result<Args> {
     Ok(Args { values, flags })
 }
 
+/// 把键值对组装成 JSON 响应。
 fn response(fields: Vec<(&str, Json)>) -> String {
     Json::O(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).text()
 }
 
+/// 把配置覆盖项转成 JSON。
 fn overridden_json(cfg: &config::Config) -> Json {
     Json::A(cfg.overridden.iter().map(|x| Json::S(x.clone())).collect())
 }
 
+/// 应用命令行上的通用配置覆盖。
 fn apply_common(cfg: &mut config::Config, args: &Args) {
     if let Some(v) = args.values.get("root") {
         cfg.roots = v.clone();
@@ -75,6 +79,7 @@ fn apply_common(cfg: &mut config::Config, args: &Args) {
     }
 }
 
+/// 执行一次建索引动作。
 fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
     apply_common(cfg, args);
     if cfg.roots.is_empty() {
@@ -154,6 +159,7 @@ fn build(cfg: &mut config::Config, args: &Args) -> Result<String> {
     ]))
 }
 
+/// 直接读取本地快照执行搜索。
 fn local_search(cfg: &config::Config, base: &str, text: &str,
                 limit: Option<usize>, cursor: Option<&str>, case_sensitive: bool,
                 regex_mode: bool) -> Result<String> {
@@ -192,6 +198,7 @@ fn local_search(cfg: &config::Config, base: &str, text: &str,
     Ok(Json::O(fields).text())
 }
 
+/// 执行搜索动作。
 fn search(cfg: &mut config::Config, args: &Args) -> Result<String> {
     if let Some(v) = args.values.get("socket") {
         cfg.socket_path = v[0].clone();
@@ -233,6 +240,7 @@ fn search(cfg: &mut config::Config, args: &Args) -> Result<String> {
     Ok(response)
 }
 
+/// 运行查询基准。
 fn bench(cfg: &mut config::Config, args: &Args) -> Result<String> {
     apply_common(cfg, args);
     if cfg.roots.is_empty() {
@@ -257,6 +265,7 @@ fn bench(cfg: &mut config::Config, args: &Args) -> Result<String> {
     ]))
 }
 
+/// 以常驻模式运行。
 fn daemon(cfg: &config::Config) -> Result<String> {
     #[cfg(target_os = "linux")]
     {
@@ -283,6 +292,7 @@ fn daemon(cfg: &config::Config) -> Result<String> {
 }
 
 #[cfg(windows)]
+/// 运行磁盘索引实验命令。
 fn index_lab(args: &Args) -> Result<String> {
     use index::disk::{DiskIndex, Query, build_mft, build_walk, compact, import_snapshot};
     let arg = |name| args.values.get(name).and_then(|v| v.first()).map(String::as_str);
@@ -344,6 +354,7 @@ fn index_lab(args: &Args) -> Result<String> {
     Ok(response(vec![("entries",Json::U(count)),("open_us",Json::U(open_us)),("queries",Json::A(times))]))
 }
 
+/// 分派动作并返回响应文本。
 fn run() -> Result<String> {
     let raw: Vec<String> = std::env::args().collect();
     if raw.get(1).is_some_and(|v| v == "--version") {
@@ -405,6 +416,7 @@ fn run() -> Result<String> {
     }
 }
 
+/// 进程入口，输出响应或错误 JSON。
 fn main() {
     match run() {
         Ok(out) => println!("{}", out),

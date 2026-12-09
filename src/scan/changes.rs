@@ -1,3 +1,5 @@
+use std::path::Path;
+use crate::platform;
 use crate::error::{AppError, Result};
 use crate::event::FsEvent;
 use crate::index::Index;
@@ -18,11 +20,13 @@ pub enum Change {
     Rescan,
 }
 
+/// 返回当前 Unix 秒数。
 fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// 取路径的父目录。
 fn parent_of(path: &str) -> String {
     match path.rfind('/') {
         Some(i) if i > 0 => path[..i].to_string(),
@@ -30,6 +34,7 @@ fn parent_of(path: &str) -> String {
     }
 }
 
+/// 把原生事件转成变更记录。
 pub fn from_event(ev: &FsEvent) -> Vec<Change> {
     let normalized = |p: &std::path::PathBuf| p.to_string_lossy().replace('\\', "/");
     match ev {
@@ -47,6 +52,7 @@ pub fn from_event(ev: &FsEvent) -> Vec<Change> {
     }
 }
 
+/// 把变更记录转成 JSON。
 fn to_json(seq: u64, c: &Change) -> String {
     let (op, path) = match c {
         Change::Upsert(p) => ("upsert", Some(p.as_str())),
@@ -66,6 +72,7 @@ fn to_json(seq: u64, c: &Change) -> String {
     Json::O(fields).text()
 }
 
+/// 从 JSON 还原变更记录。
 fn from_json(v: &Json) -> std::result::Result<(u64, Change), String> {
     let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64;
     let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("");
@@ -80,6 +87,7 @@ fn from_json(v: &Json) -> std::result::Result<(u64, Change), String> {
     }
 }
 
+/// 读取变更流水的最后序号。
 pub fn last_seq(path: &str) -> u64 {
     let f = match fs::File::open(path) { Ok(f) => f, Err(_) => return 0 };
     let mut last = 0;
@@ -91,6 +99,9 @@ pub fn last_seq(path: &str) -> u64 {
     last
 }
 
+/// 追加一批变更到流水。
+/// # Errors
+/// 变更流水读写失败或需要全量对账时返回错误。
 pub fn append(path: &str, records: &[Change]) -> Result<u64> {
     if records.is_empty() {
         return Ok(last_seq(path));
@@ -116,6 +127,7 @@ pub fn append(path: &str, records: &[Change]) -> Result<u64> {
     Ok(seq)
 }
 
+/// 按大小轮转变更流水。
 fn rotate(path: &str) -> Result<()> {
     let seq = last_seq(path);
     // 轮转仍以「需要全量重建」开头，但保留最近一段记录，避免抹掉对账期间刚写入的变化。
@@ -140,6 +152,9 @@ fn rotate(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// 读取水位之后的变更。
+/// # Errors
+/// 变更流水读写失败或需要全量对账时返回错误。
 pub fn load_since(path: &str, watermark: u64) -> Result<(Vec<Change>, u64)> {
     let f = match fs::File::open(path) {
         Ok(f) => f,
@@ -165,6 +180,7 @@ pub fn load_since(path: &str, watermark: u64) -> Result<(Vec<Change>, u64)> {
     Ok((out, latest))
 }
 
+/// 判断路径是否落在任一子树下。
 fn under_tree(path: &str, trees: &std::collections::HashSet<std::borrow::Cow<'_, str>>) -> bool {
     let mut path = path;
     loop {
@@ -182,23 +198,29 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// 合并两批准备好的更新。
     pub(crate) fn merge(&mut self, other: Self) {
         self.removes.extend(other.removes);
         self.dirs.extend(other.dirs);
         self.trees.extend(other.trees);
     }
 
+    /// 把变更应用到内存索引并返回是否需要全量对账。
     pub(crate) fn apply(self, index: &mut Index) {
         index.apply_updates(&self.removes, self.dirs, self.trees);
     }
 }
 
+/// 把变更应用到内存索引并返回是否需要全量对账。
+/// # Errors
+/// 变更流水读写失败或需要全量对账时返回错误。
 pub fn apply(index: &mut Index, changes: &[Change], excludes: &[String]) -> Result<bool> {
     let (prepared, need_full) = prepare(changes, excludes);
     prepared.apply(index);
     Ok(need_full)
 }
 
+/// 把变更批量归并为删除、目录更新与子树扫描。
 pub(crate) fn prepare(changes: &[Change], excludes: &[String]) -> (Prepared, bool) {
     let mut need_full = false;
     // 重放可能上千条，删除和目录更新都批量归并，避免每条都遍历整份索引。
@@ -255,6 +277,7 @@ mod tests {
     use super::*;
     use crate::index::Entry;
 
+    /// 构造测试用条目。
     fn entry(path: &str) -> Entry {
         let p = path.replace('\\', "/");
         let name = p.rsplit('/').next().unwrap_or("").to_owned();
@@ -265,6 +288,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证轮转保留最近记录。
     fn rotate_keeps_recent_records() {
         let dir = std::env::temp_dir().join(format!("diskseek-rotate-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -286,6 +310,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证重扫标记会向上传递。
     fn rescan_flag_propagates() {
         let mut idx = Index { entries: vec![entry("/d/a.txt")] };
         assert!(apply(&mut idx, &[Change::Rescan], &[]).unwrap());
@@ -293,6 +318,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证删除会连带子树。
     fn remove_deletes_prefix() {
         let mut idx = Index { entries: vec![entry("/d/sub/a.txt"), entry("/d/b.txt")] };
         assert!(!apply(&mut idx, &[Change::Remove("/d/sub".into())], &[]).unwrap());
@@ -301,6 +327,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证刷新移动子树会替换旧前缀。
     fn refresh_moved_tree_replaces_old_prefix_and_reads_unchanged_children() {
         let base = std::env::temp_dir().join(format!("diskseek-moved-tree-{}", std::process::id()));
         let old = base.join("old");
@@ -322,6 +349,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证水位之后可正确重放。
     fn append_and_load_after_watermark() {
         let dir = std::env::temp_dir().join(format!("diskseek-changes-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -351,6 +379,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证事件转变更。
     fn event_to_change() {
         assert_eq!(
             from_event(&FsEvent::Created(std::path::PathBuf::from("/d/new.txt"))),
@@ -372,4 +401,33 @@ mod tests {
             vec![Change::Upsert("/d".into()), Change::Upsert("/d/sub".into())]
         );
     }
+}
+
+#[cfg(windows)]
+/// 把原生事件转成逐文件核对的磁盘索引变更。
+// 磁盘索引按文件核对，不再整目录替换，避免大目录反复重扫。
+pub(crate) fn disk_event_changes(events:&[FsEvent]) -> Vec<Change> {
+    events.iter().flat_map(|event| {
+        let norm=|p:&Path| platform::usn::disk_path(&p.to_string_lossy());
+        match event {
+            FsEvent::Renamed {from,to} => {
+                let (from,to)=(norm(from),norm(to));
+                let mut out=vec![Change::Remove(from.clone()),Change::RefreshEntry(from),Change::RefreshEntry(to.clone())];
+                if crate::scan::reconcile::directory_path(&to).is_dir() { out.push(Change::RefreshTree(to)); }
+                out
+            }
+            FsEvent::Created(path) => {
+                let path=norm(path);
+                let mut out=vec![Change::RefreshEntry(path.clone())];
+                if crate::scan::reconcile::directory_path(&path).is_dir() { out.push(Change::RefreshTree(path)); }
+                out
+            }
+            FsEvent::Modified(path) => vec![Change::RefreshEntry(norm(path))],
+            FsEvent::Deleted(path) => {
+                let path=norm(path);
+                vec![Change::Remove(path.clone()),Change::RefreshEntry(path)]
+            }
+            _ => from_event(event),
+        }
+    }).collect()
 }

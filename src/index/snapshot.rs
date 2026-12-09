@@ -29,15 +29,18 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// 按配置生成初始断点。
     pub fn for_config(cfg: &crate::config::Config, watermark: u64) -> Self {
         Self { roots: cfg.roots.clone(), excludes: cfg.excludes.clone(), mft_first: cfg.mft_first,
             watermark, journals: BTreeMap::new() }
     }
 
+    /// 判断断点是否仍适用于当前配置。
     pub fn matches(&self, cfg: &crate::config::Config) -> bool {
         self.roots == cfg.roots && self.excludes == cfg.excludes && self.mft_first == cfg.mft_first
     }
 
+    /// 把索引编码成快照字节。
     pub(crate) fn encode(&self) -> String {
         let strings = |v: &[String]| Json::A(v.iter().cloned().map(Json::S).collect());
         Json::O(vec![
@@ -49,12 +52,14 @@ impl Checkpoint {
         ]).text()
     }
 
+    /// 解析快照头部与条目。
     pub(crate) fn decode(data: &[u8]) -> Option<Self> {
         let v = json::parse(std::str::from_utf8(data).ok()?).ok()?;
         let strings = |key| match v.get(key)? {
             Json::A(xs) => xs.iter().map(|x| x.as_str().map(str::to_owned)).collect(),
             _ => None,
         };
+        /// 读取无符号整数。
         fn unsigned(v: &Json) -> Option<u64> {
             match v { Json::U(n) => Some(*n), Json::I(n) => u64::try_from(*n).ok(), _ => None }
         }
@@ -80,9 +85,11 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// 给出下一个 A/B 槽位。
     pub fn next_slot(&self) -> &'static str { if self.slot == "a" { "b" } else { "a" } }
 }
 
+/// 计算快照校验和。
 fn checksum(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in data {
@@ -92,10 +99,12 @@ fn checksum(data: &[u8]) -> u64 {
     h
 }
 
+/// 构造快照损坏错误。
 fn corrupt(why: &str) -> AppError {
     AppError::new("SNAPSHOT_CORRUPT", why)
 }
 
+/// 返回指定槽位的文件路径。
 pub(crate) fn slot(base: &Path, which: &str) -> PathBuf {
     let mut os = base.as_os_str().to_os_string();
     os.push(".");
@@ -103,6 +112,7 @@ pub(crate) fn slot(base: &Path, which: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// 把索引编码成快照字节。
 fn encode(index: &Index, extra_fields: bool, checkpoint: &Checkpoint) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     buf.extend_from_slice(MAGIC);
@@ -127,6 +137,7 @@ fn encode(index: &Index, extra_fields: bool, checkpoint: &Checkpoint) -> Result<
     Ok(buf)
 }
 
+/// 解析快照头部与条目。
 fn decode(data: &[u8]) -> Result<(Index, bool, Option<Checkpoint>)> {
     if data.len() < 28 {
         return Err(corrupt("快照文件太短"));
@@ -159,6 +170,7 @@ fn decode(data: &[u8]) -> Result<(Index, bool, Option<Checkpoint>)> {
     decoded
 }
 
+/// 解析快照条目主体。
 fn decode_body(data: &[u8], mut pos: usize, version: u32, extra_fields: bool)
     -> Result<(Index, bool, Option<Checkpoint>)> {
     let body_end = data.len();
@@ -204,20 +216,28 @@ fn decode_body(data: &[u8], mut pos: usize, version: u32, extra_fields: bool)
     Ok((Index { entries }, extra_fields, checkpoint))
 }
 
+/// 按 A/B 槽位保存索引。
+/// # Errors
+/// 快照损坏、版本不兼容或校验失败时返回错误。
 pub fn save(base: &Path, index: &Index, extra_fields: bool, checkpoint: &Checkpoint) -> Result<()> {
     save_to(base, index, extra_fields, checkpoint, None).map(|_| ())
 }
 
+/// 把已编码内容写入指定文件。
 pub fn save_to(base: &Path, index: &Index, extra_fields: bool, checkpoint: &Checkpoint,
                next: Option<&'static str>) -> Result<&'static str> {
     let data = encode_checkpoint(index, extra_fields, checkpoint)?;
     save_encoded(base, &data, next)
 }
 
+/// 把断点附加到快照元数据。
+/// # Errors
+/// 快照损坏、版本不兼容或校验失败时返回错误。
 pub(crate) fn encode_checkpoint(index: &Index, extra_fields: bool, checkpoint: &Checkpoint) -> Result<Vec<u8>> {
     encode(index, extra_fields, checkpoint)
 }
 
+/// 以原子替换方式写入快照。
 pub(crate) fn save_encoded(base: &Path, data: &[u8], next: Option<&'static str>) -> Result<&'static str> {
     let next = next.unwrap_or_else(|| if modified_at(&slot(base, "a")) <= modified_at(&slot(base, "b")) { "a" } else { "b" });
     let target = slot(base, next);
@@ -234,15 +254,22 @@ pub(crate) fn save_encoded(base: &Path, data: &[u8], next: Option<&'static str>)
     Ok(next)
 }
 
+/// 读取文件修改时间（Unix 秒）。
 fn modified_at(p: &Path) -> SystemTime {
     fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
+/// 加载快照并返回索引、时间与断点。
+/// # Errors
+/// 快照损坏、版本不兼容或校验失败时返回错误。
 pub fn load(base: &Path) -> Result<(Index, i64, bool)> {
     let loaded = load_with_checkpoint(base)?;
     Ok((loaded.index, loaded.at, loaded.extra_fields))
 }
 
+/// 加载快照并附带解析断点。
+/// # Errors
+/// 快照损坏、版本不兼容或校验失败时返回错误。
 pub fn load_with_checkpoint(base: &Path) -> Result<Loaded> {
     let mut candidates: Vec<_> = Vec::new();
     let mut denied = false;
@@ -279,6 +306,8 @@ pub fn load_with_checkpoint(base: &Path) -> Result<Loaded> {
 /// Read a legacy snapshot sequentially. The caller must stage its writes and
 /// publish them only after this returns: the checksum is verified last.
 #[cfg(windows)]
+/// # Errors
+/// 快照损坏、版本不兼容或校验失败时返回错误。
 pub(crate) fn stream_file(path: &Path, mut visit: impl FnMut(Entry) -> Result<()>)
     -> Result<(i64, bool, Option<Checkpoint>)> {
     use std::io::{BufReader, Read};
@@ -336,6 +365,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证可选字段确实改变快照内容。
     fn optional_field_changes_the_actual_snapshot() {
         let index = Index { entries: vec![Entry { path: "C:/demo.txt".into(),
             name: "demo.txt".into(), is_dir: false,
@@ -354,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证备用槽位保存失败后仍可用。
     fn fallback_keeps_its_own_positions_and_survives_failed_save() {
         let folder = std::env::temp_dir().join(format!("diskseek-checkpoint-test-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
@@ -384,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证加载去重并保留最新值。
     fn loading_removes_exact_duplicates_and_keeps_latest_value() {
         let entry = |size| Entry { path: "C:/root.txt".into(), name: "root.txt".into(),
             is_dir: false, size, mtime: 0, parent_mtime: 0 };
@@ -395,6 +427,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证旧版本快照保留附加字段。
     fn old_snapshot_retains_extra_field() {
         for version in [1u32, 2] {
             let mut old = encode(&Index { entries: Vec::new() }, true, &Checkpoint::default()).unwrap();

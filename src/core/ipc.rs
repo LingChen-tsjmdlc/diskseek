@@ -2,14 +2,17 @@ use crate::error::Result;
 use std::io;
 
 pub trait Conn: Send {
+    /// 从连接读一行，以换行符为界。
     fn read_line(&mut self) -> io::Result<Option<String>>;
     fn write_line(&mut self, line: &str) -> io::Result<()>;
 }
 
 pub trait Listen {
+    /// 接受一个客户端连接。
     fn accept(&mut self) -> io::Result<Box<dyn Conn>>;
 }
 
+/// 从缓冲区切出完整的一行。
 fn take_line(buf: &mut Vec<u8>) -> Option<String> {
     let pos = buf.iter().position(|&b| b == b'\n')?;
     let mut line: Vec<u8> = buf.drain(..=pos).collect();
@@ -33,6 +36,9 @@ mod imp {
     pub struct Server(UnixListener);
     pub struct Client { stream: UnixStream, buf: Vec<u8> }
 
+    /// 创建监听端，等待客户端接入。
+    /// # Errors
+    /// 通道不可用或读写失败时返回 `IPC_ERROR`。
     pub fn server(path: &str) -> Result<Server> {
         if fs::metadata(path).is_ok() {
             if UnixStream::connect(path).is_ok() {
@@ -49,12 +55,16 @@ mod imp {
     }
 
     impl Listen for Server {
+        /// 接受一个客户端连接。
         fn accept(&mut self) -> io::Result<Box<dyn Conn>> {
             let (s, _) = self.0.accept()?;
             Ok(Box::new(Client { stream: s, buf: Vec::new() }))
         }
     }
 
+    /// 按通道名连接服务端。
+    /// # Errors
+    /// 通道不可用或读写失败时返回 `IPC_ERROR`。
     pub fn client(path: &str) -> Result<Client> {
         let s = UnixStream::connect(path).map_err(|_| {
             AppError::new("SERVICE_NOT_RUNNING", "连不上常驻服务，不会退回旧快照")
@@ -63,6 +73,7 @@ mod imp {
     }
 
     impl Conn for Client {
+        /// 从连接读一行，以换行符为界。
         fn read_line(&mut self) -> io::Result<Option<String>> {
             loop {
                 if let Some(line) = take_line(&mut self.buf) { return Ok(Some(line)); }
@@ -78,6 +89,7 @@ mod imp {
             }
         }
 
+        /// 写入一行并追加换行。
         fn write_line(&mut self, line: &str) -> io::Result<()> {
             self.stream.write_all(line.as_bytes())?;
             self.stream.write_all(b"\n")?;
@@ -103,19 +115,25 @@ mod imp {
     type Handle = *mut c_void;
 
     unsafe extern "system" {
+        /// 创建命名管道实例。
         fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32,
             max_instances: u32, out_buf: u32, in_buf: u32, timeout: u32,
             sec: *mut c_void) -> Handle;
+        /// 等待客户端连上管道。
         fn ConnectNamedPipe(h: Handle, ov: *mut c_void) -> i32;
         fn SetNamedPipeHandleState(h: Handle, mode: *const u32, count: *const u32, timeout: *const u32) -> i32;
+        /// 从句柄读取数据。
         fn ReadFile(h: Handle, buf: *mut u8, n: u32, got: *mut u32, ov: *mut c_void) -> i32;
         fn WriteFile(h: Handle, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> i32;
+        /// 关闭系统句柄。
         fn CloseHandle(h: Handle) -> i32;
         fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
             disp: u32, flags: u32, template: Handle) -> Handle;
+        /// 等待管道实例可用。
         fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
     }
 
+    /// 把通道名转成 Windows 管道路径。
     fn pipe_name(path: &str) -> Vec<u16> {
         let part: String = path.chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -127,6 +145,7 @@ mod imp {
             .collect()
     }
 
+    /// 判断句柄是否无效。
     fn invalid(h: Handle) -> bool { h as isize == -1 }
 
     pub struct Server { name: Vec<u16>, guard: Option<Handle>, security: Security }
@@ -134,6 +153,7 @@ mod imp {
 
     unsafe impl Send for Client {}
 
+    /// 创建单个管道实例。
     fn instance(name: &[u16], security: &Security, first: bool) -> io::Result<Handle> {
         let mut attrs = security.attributes();
         let mode = DUPLEX | if first { FIRST_INSTANCE } else { 0 };
@@ -144,6 +164,9 @@ mod imp {
         if invalid(h) { Err(io::Error::last_os_error()) } else { Ok(h) }
     }
 
+    /// 创建监听端，等待客户端接入。
+    /// # Errors
+    /// 通道不可用或读写失败时返回 `IPC_ERROR`。
     pub fn server(path: &str) -> Result<Server> {
         let name = pipe_name(path);
         let security = Security::owner_and_system(false).map_err(|e| {
@@ -156,6 +179,7 @@ mod imp {
     }
 
     impl Drop for Server {
+        /// 释放连接占用的句柄。
         fn drop(&mut self) {
             if let Some(h) = self.guard.take() {
                 unsafe { CloseHandle(h); }
@@ -164,6 +188,7 @@ mod imp {
     }
 
     impl Listen for Server {
+        /// 接受一个客户端连接。
         fn accept(&mut self) -> io::Result<Box<dyn Conn>> {
             let h = match self.guard.take() {
                 Some(h) => h,
@@ -187,6 +212,9 @@ mod imp {
         }
     }
 
+    /// 按通道名连接服务端。
+    /// # Errors
+    /// 通道不可用或读写失败时返回 `IPC_ERROR`。
     pub fn client(path: &str) -> Result<Client> {
         let name = pipe_name(path);
         let open = || unsafe {
@@ -214,6 +242,7 @@ mod imp {
     }
 
     impl Conn for Client {
+        /// 从连接读一行，以换行符为界。
         fn read_line(&mut self) -> io::Result<Option<String>> {
             loop {
                 if let Some(line) = take_line(&mut self.buf) { return Ok(Some(line)); }
@@ -242,6 +271,7 @@ mod imp {
             }
         }
 
+        /// 写入一行并追加换行。
         fn write_line(&mut self, line: &str) -> io::Result<()> {
             let mut data = line.as_bytes().to_vec();
             data.push(b'\n');
@@ -256,6 +286,7 @@ mod imp {
     }
 
     impl Drop for Client {
+        /// 释放连接占用的句柄。
         fn drop(&mut self) {
             unsafe { CloseHandle(self.h); }
         }
@@ -267,6 +298,7 @@ mod imp {
         use crate::platform::security::as_anonymous;
 
         #[test]
+        /// 验证匿名访问被拒、属主可连。
         fn windows_pipe_rejects_anonymous_and_accepts_owner() {
             let path = format!("ipc-test-{}", std::process::id());
             let mut listener = server(&path).unwrap();

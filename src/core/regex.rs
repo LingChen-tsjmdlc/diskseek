@@ -26,6 +26,7 @@ pub struct Regex {
     plain: Option<String>,
 }
 
+/// 匹配单个正则原子。
 fn atom_matches(atom: &Atom, c: char) -> bool {
     match atom {
         Atom::Char(x) => *x == c,
@@ -38,6 +39,7 @@ fn atom_matches(atom: &Atom, c: char) -> bool {
 }
 
 impl Regex {
+    /// 判断整串是否命中。
     pub fn is_match(&self, text: &str) -> bool {
         if let Some(literal) = &self.plain {
             return match (self.anchored_start, self.anchored_end) {
@@ -52,6 +54,7 @@ impl Regex {
         (0..=chars.len()).any(|start| self.matches_from(&chars, 0, start))
     }
 
+    /// 从指定位置尝试匹配。
     fn matches_from(&self, chars: &[char], pi: usize, ci: usize) -> bool {
         if pi == self.pieces.len() {
             return !self.anchored_end || ci == chars.len();
@@ -92,6 +95,9 @@ impl Regex {
     }
 }
 
+/// 编译正则为可匹配的结构。
+/// # Errors
+/// 正则语法非法时返回 `INVALID_ARGUMENT`。
 pub fn compile(pattern: &str) -> Result<Regex, String> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut pieces: Vec<Piece> = Vec::new();
@@ -164,6 +170,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证字面量与通配符。
     fn literal_and_wildcards() {
         let r = compile("mod.*\\.rs$").unwrap();
         assert!(r.is_match("mod.rs"));
@@ -172,6 +179,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证锚点与字符类。
     fn anchors_and_classes() {
         let r = compile("^[a-z]+[0-9]?$").unwrap();
         assert!(r.is_match("abc"));

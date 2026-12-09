@@ -27,19 +27,25 @@ const USN_REASON_RENAME_OLD_NAME: u32 = 0x00001000;
 const USN_REASON_RENAME_NEW_NAME: u32 = 0x00002000;
 
 unsafe extern "system" {
+    /// 打开卷句柄。
     fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
         disp: u32, flags: u32, template: Handle) -> Handle;
+    /// 向卷发送控制码。
     fn DeviceIoControl(h: Handle, code: u32, input: *mut c_void, in_len: u32,
         output: *mut c_void, out_len: u32, returned: *mut u32,
         overlapped: *mut c_void) -> i32;
+    /// 关闭句柄。
     fn CloseHandle(h: Handle) -> i32;
     fn OpenFileById(volume: Handle, id: *const FileId, access: u32, share: u32,
         security: *mut c_void, flags: u32) -> Handle;
+    /// 按句柄读取最终路径。
     fn GetFinalPathNameByHandleW(h: Handle, path: *mut u16, len: u32, flags: u32) -> u32;
     fn GetLastError() -> u32;
+    /// 读取卷的设备路径。
     fn GetVolumeNameForVolumeMountPointW(root: *const u16, name: *mut u16, len: u32) -> i32;
 }
 
+/// 发送日志控制码并返回有效字节数。
 fn ioctl(h: Handle, code: u32, input: &[u8], out: &mut [u8]) -> Result<usize> {
     let mut returned: u32 = 0;
     let ok = unsafe {
@@ -57,18 +63,22 @@ fn ioctl(h: Handle, code: u32, input: &[u8], out: &mut [u8]) -> Result<usize> {
     Ok(returned as usize)
 }
 
+/// 从缓冲指定偏移读 u64。
 fn u64_at(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
 }
 
+/// 从缓冲指定偏移读 u32。
 fn u32_at(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
 }
 
+/// 从缓冲指定偏移读 u16。
 fn u16_at(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(buf[off..off + 2].try_into().unwrap())
 }
 
+/// 解析一条变更记录的编号、父编号、原因与名字。
 fn record(buf: &[u8], off: usize) -> Option<(usize, u64, u64, u32, String)> {
     if off + 60 > buf.len() { return None; }
     let len = u32_at(buf, off) as usize;
@@ -89,6 +99,7 @@ fn record(buf: &[u8], off: usize) -> Option<(usize, u64, u64, u32, String)> {
     Some((len, frn, parent, reason, name))
 }
 
+/// 打开指定盘符的卷。
 fn open_volume(volume_id: &str) -> Result<Handle> {
     let name: Vec<u16> = volume_id.trim_end_matches('\\')
         .encode_utf16().chain(std::iter::once(0)).collect();
@@ -105,6 +116,7 @@ fn open_volume(volume_id: &str) -> Result<Handle> {
     Ok(h)
 }
 
+/// 把根目录按所属卷分组。
 pub fn group_roots(roots: &[String]) -> BTreeMap<Option<String>, Vec<String>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for root in roots {
@@ -116,6 +128,7 @@ pub fn group_roots(roots: &[String]) -> BTreeMap<Option<String>, Vec<String>> {
 #[repr(C)]
 struct FileId { size: u32, kind: u32, value: [u64; 2] }
 
+/// 按文件编号还原目录路径。
 fn directory_by_id(volume: Handle, volume_id: &str, drive: &str, id: u64) -> Option<String> {
     let id = FileId { size: size_of::<FileId>() as u32, kind: 0, value: [id, 0] };
     let h = unsafe { OpenFileById(volume, &id, 0x80, 7, std::ptr::null_mut(), 0x0220_0000) };
@@ -135,11 +148,13 @@ fn directory_by_id(volume: Handle, volume_id: &str, drive: &str, id: u64) -> Opt
     Some(disk_path(&format!("{drive}:/{relative}")))
 }
 
+/// 判断目录是否落在索引根范围内。
 fn within_roots(dir: &str, roots: &[String]) -> bool {
     let dir = normalized(dir);
     roots.iter().any(|root| path_contains(&normalized(root), &dir))
 }
 
+/// 把系统路径统一成索引路径格式。
 pub fn disk_path(path: &str) -> String {
     let mut path = path.strip_prefix("\\\\?\\").or_else(|| path.strip_prefix("//?/")).unwrap_or(path)
         .replace('\\', "/").trim_end_matches('/').to_owned();
@@ -149,30 +164,36 @@ pub fn disk_path(path: &str) -> String {
     path
 }
 
+/// 去掉路径末尾分隔符。
 fn normalized(path: &str) -> String { disk_path(path).to_lowercase() }
 
 fn path_contains(root: &str, path: &str) -> bool {
     path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
 }
 
+/// 判断变更是否触及索引根或其上级。
 fn touches_root(path: &str, roots: &[String]) -> bool {
     let path = normalized(path);
     roots.iter().any(|root| path_contains(&path, &normalized(root)))
 }
 
+/// 判断该组根目录是否有可用日志。
 pub fn trackable(roots: &[String]) -> bool {
     roots.iter().all(|root| std::fs::canonicalize(root).is_ok_and(|path| {
         disk_path(&path.to_string_lossy()) == disk_path(root)
     }))
 }
 
+/// 构造需要全量重建的错误。
 fn rebuild(why: &str) -> AppError { AppError::new("NEED_FULL_RESCAN", why) }
 
 struct Volume(Handle);
 impl Drop for Volume {
+    /// 释放卷句柄。
     fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
 }
 
+/// 读取卷的设备标识。
 fn volume_id(drive: &str) -> Result<String> {
     let root: Vec<u16> = format!("{drive}:\\\0").encode_utf16().collect();
     let mut name = [0u16; 64];
@@ -182,6 +203,7 @@ fn volume_id(drive: &str) -> Result<String> {
     Ok(String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]))
 }
 
+/// 读取变更日志的当前位置与起始位置。
 fn journal_head(h: Handle, volume_id: String) -> Result<(JournalPosition, u64)> {
     let mut journal = [0u8; 56];
     if ioctl(h, FSCTL_QUERY_USN_JOURNAL, &[], &mut journal)? < journal.len() {
@@ -191,12 +213,16 @@ fn journal_head(h: Handle, volume_id: String) -> Result<(JournalPosition, u64)> 
         u64_at(&journal, 8).max(u64_at(&journal, 24))))
 }
 
+/// 读取指定卷的当前日志位置。
+/// # Errors
+/// 日志位置失效或路径无法还原时返回 `NEED_FULL_RESCAN`。
 pub fn current(drive: &str) -> Result<JournalPosition> {
     let id = volume_id(drive)?;
     let h = Volume(open_volume(&id)?);
     journal_head(h.0, id).map(|(head, _)| head)
 }
 
+/// 捕获各卷当前日志位置作为基线。
 pub fn capture(roots: &[String]) -> BTreeMap<String, JournalPosition> {
     group_roots(roots).into_iter().filter_map(|(drive, roots)| {
         let drive = drive?;
@@ -205,6 +231,7 @@ pub fn capture(roots: &[String]) -> BTreeMap<String, JournalPosition> {
     }).collect()
 }
 
+/// 校验保存的位置仍在日志有效范围内。
 fn validate_position(saved: &JournalPosition, head: &JournalPosition, first: u64) -> Result<()> {
     if saved.volume_id != head.volume_id || saved.journal_id != head.journal_id {
         return Err(rebuild("磁盘身份或变更日志已更换"));
@@ -215,16 +242,19 @@ fn validate_position(saved: &JournalPosition, head: &JournalPosition, first: u64
     Ok(())
 }
 
+/// 从保存位置重放变更直到日志头。
 pub fn replay(volume: &str, roots: &[String], saved: &JournalPosition, progress: &Progress,
               base: u64, weight: u64) -> Result<(Vec<Change>, JournalPosition)> {
     replay_with_limits(volume,roots,saved,progress,base,weight,MAX_RAW_RECORDS,MAX_RECORDS,&mut |_|None,&mut |_|Ok(None))
 }
 
+/// 分批重放日志，附带目录编号与按名查索引能力。
 pub(crate) fn replay_bounded(volume: &str, roots: &[String], saved: &JournalPosition, progress: &Progress,
     lookup:&mut dyn FnMut(u64)->Option<String>, indexed:&mut dyn FnMut(&str)->Result<Option<Vec<String>>>) -> Result<(Vec<Change>, JournalPosition)> {
     replay_with_limits(volume,roots,saved,progress,0,0,60_000,180_000,lookup,indexed)
 }
 
+/// 按原始记录与变更数量上限重放一批。
 fn replay_with_limits(volume: &str, roots: &[String], saved: &JournalPosition, progress: &Progress,
     base:u64, weight:u64, raw_limit:usize, change_limit:usize,
     lookup:&mut dyn FnMut(u64)->Option<String>, indexed:&mut dyn FnMut(&str)->Result<Option<Vec<String>>>) -> Result<(Vec<Change>, JournalPosition)> {
@@ -369,6 +399,7 @@ struct ChangePaths {
     trees: HashSet<String>,
 }
 
+/// 把一条记录转成逐文件的刷新或删除。
 fn collect_entry_change(r: &Record, dir: String, roots: &[String], paths: &mut ChangePaths,
                         out: &mut Vec<Change>) -> Result<()> {
     if dir.split('/').any(|part| part.starts_with('$')) { return Ok(()); }
@@ -387,6 +418,7 @@ fn collect_entry_change(r: &Record, dir: String, roots: &[String], paths: &mut C
     Ok(())
 }
 
+/// 把一条记录转成目录级或子树级变更。
 fn collect_change(r: &Record, dir: String, roots: &[String], paths: &mut ChangePaths,
                   out: &mut Vec<Change>) -> Result<()> {
     let destructive = r.reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0;
@@ -410,6 +442,7 @@ fn collect_change(r: &Record, dir: String, roots: &[String], paths: &mut ChangeP
 }
 
 // 优先查现存目录；已删除的目录用这批日志补出路径。
+/// 按本批记录中的父编号链还原目录路径。
 fn resolve_path(id: u64, known: &HashMap<u64, (u64, &str)>,
                 live: &mut dyn FnMut(u64) -> Option<String>) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
@@ -436,6 +469,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证已删目录链可从记录还原。
     fn resolve_path_rebuilds_deleted_chain_from_records() {
         let known: HashMap<u64, (u64, &str)> = HashMap::from([
             (10, (5, "Old")),
@@ -448,6 +482,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证卷标识与日志范围校验。
     fn validates_each_journal_identity_and_range() {
         let head = JournalPosition { volume_id: "volume-a".into(), journal_id: 11, next: 300 };
         let valid = JournalPosition { next: 200, ..head.clone() };
@@ -459,6 +494,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证同盘根目录共用日志。
     fn roots_on_the_same_drive_share_a_journal() {
         let groups = group_roots(&["c:/a".into(), "C:\\b".into(), "D:/c".into(), "relative".into()]);
         assert_eq!(groups[&Some("C".into())].len(), 2);
@@ -467,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证元数据变更不触发普通目录读。
     fn ntfs_metadata_does_not_trigger_normal_directory_reads() {
         let record = Record { frn: 30, parent: 5, reason: USN_REASON_FILE_CREATE, is_dir: false, name: "internal".into() };
         let mut paths = ChangePaths::default();
@@ -476,6 +513,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证目录移动分别删除与刷新。
     fn directory_moves_scope_removal_and_refresh_independently() {
         let old = Record { frn: 30, parent: 5, reason: USN_REASON_RENAME_OLD_NAME, is_dir: true, name: "Old".into() };
         let new = Record { reason: USN_REASON_RENAME_NEW_NAME, name: "New".into(), ..old };
@@ -504,6 +542,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证日志范围按路径分段判断。
     fn journal_scope_uses_component_boundaries() {
         let roots = ["c:\\users\\Owner\\".to_string()];
         assert!(within_roots("C:/Users/Owner/Desktop", &roots));

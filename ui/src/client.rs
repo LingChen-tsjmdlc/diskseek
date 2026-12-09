@@ -24,6 +24,7 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// 从参数表取出可取值的键。
     fn param(self) -> Option<&'static str> {
         match self {
             Self::All => None,
@@ -57,6 +58,7 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// 按错误码和说明构造失败。
     pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
@@ -73,6 +75,9 @@ pub struct Client {
 }
 
 impl Client {
+    /// 解析界面启动参数并读取配置。
+    /// # Errors
+    /// 服务返回错误码时转成界面失败。
     pub fn from_args() -> Result<Self, Failure> {
         let mut config_path = None;
         let mut socket = None;
@@ -116,6 +121,7 @@ impl Client {
         })
     }
 
+    /// 向服务发送一次请求并解析响应。
     fn request(&self, fields: Vec<(String, Json)>) -> Result<Json, Failure> {
         let mut conn = ipc::client(&self.socket).map_err(|e| Failure::new(e.code, e.message))?;
         conn.write_line(&Json::O(fields).text())
@@ -127,6 +133,9 @@ impl Client {
         decode_reply(&reply)
     }
 
+    /// 查询服务状态。
+    /// # Errors
+    /// 服务返回错误码时转成界面失败。
     pub fn status(&self) -> Result<Status, Failure> {
         let v = self.request(vec![("op".into(), Json::S("status".into()))])?;
         let progress = flag(&v, "progress_active")?.then(|| {
@@ -154,11 +163,15 @@ impl Client {
         })
     }
 
+    /// 请求服务重新对账。
+    /// # Errors
+    /// 服务返回错误码时转成界面失败。
     pub fn rescan(&self) -> Result<(), Failure> {
         self.request(vec![("op".into(), Json::S("rescan".into()))])
             .map(|_| ())
     }
 
+    /// 按关键词、游标与类型发起搜索。
     pub fn search(
         &self,
         query: String,
@@ -170,6 +183,7 @@ impl Client {
     }
 }
 
+/// 请求一页结果。
 fn request_page(
     query: String,
     cursor: Option<String>,
@@ -190,6 +204,7 @@ fn request_page(
     }
 }
 
+/// 组装分页搜索的请求字段。
 fn page_request(query: String, cursor: Option<String>, kind: Kind) -> Vec<(String, Json)> {
     let mut fields = vec![("limit".into(), Json::U(200))];
     if query.is_empty() {
@@ -207,6 +222,7 @@ fn page_request(query: String, cursor: Option<String>, kind: Kind) -> Vec<(Strin
     fields
 }
 
+/// 解析服务响应，错误时转成失败。
 fn decode_reply(reply: &str) -> Result<Json, Failure> {
     let v = json::parse(reply).map_err(|_| invalid("JSON"))?;
     if !flag(&v, "ok")? {
@@ -219,6 +235,7 @@ fn decode_reply(reply: &str) -> Result<Json, Failure> {
     Ok(v)
 }
 
+/// 把响应解析成结果页。
 fn parse_page(v: &Json) -> Result<Page, Failure> {
     let Some(Json::A(items)) = v.get("items") else {
         return Err(invalid("items"));
@@ -252,20 +269,25 @@ fn parse_page(v: &Json) -> Result<Page, Failure> {
     })
 }
 
+/// 构造非法参数失败。
 fn invalid(field: &str) -> Failure {
     Failure::new("PROTOCOL", format!("后端响应字段无效：{field}"))
 }
+/// 取可选字符串字段。
 fn optional_text(v: &Json, key: &str) -> Option<String> {
     v.get(key).and_then(Json::as_str).map(str::to_owned)
 }
+/// 取必填字符串字段。
 fn text(v: &Json, key: &str) -> Result<String, Failure> {
     optional_text(v, key).ok_or_else(|| invalid(key))
 }
+/// 取布尔字段。
 fn flag(v: &Json, key: &str) -> Result<bool, Failure> {
     v.get(key)
         .and_then(Json::as_bool)
         .ok_or_else(|| invalid(key))
 }
+/// 取整数字段。
 fn number(v: &Json, key: &str) -> Result<u64, Failure> {
     match v.get(key) {
         Some(Json::U(n)) => Ok(*n),
@@ -279,6 +301,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证空关键词浏览与游标。
     fn blank_query_browses_and_keeps_its_pagination_cursor() {
         let request = Json::O(page_request(
             String::new(),
@@ -295,6 +318,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证旧服务降级时不重启。
     fn old_worker_falls_back_without_restarting_or_losing_cursor() {
         let mut calls = 0;
         let page = request_page(
@@ -329,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证结果解析含中文路径。
     fn search_parses_total_cursor_and_utf8_rows() {
         let reply = decode_reply(r#"{"ok":true,"v":1,"fresh":false,"total":40,"cursor":"D:/素材/雪.txt","items":[{"path":"D:/素材/雪.txt","dir":"D:/素材","name":"雪.txt","is_dir":false,"size":12,"mtime":0}]}"#).unwrap();
         let page = parse_page(&reply).unwrap();
@@ -340,6 +365,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    /// 验证经管道查询中文与游标。
     fn queries_windows_pipe_with_utf8_and_cursor() {
         use crate::ipc::Listen as _;
         use std::{
@@ -379,6 +405,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证服务错误不被当成空结果。
     fn service_errors_are_not_treated_as_empty_results() {
         let result = decode_reply(
             r#"{"ok":false,"error":{"code":"INDEX_BUILDING","message":"正在建索引"}}"#,

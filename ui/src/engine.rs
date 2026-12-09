@@ -23,6 +23,7 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// 创建连接状态机。
     pub fn new(client: Client) -> Self {
         Self {
             client,
@@ -31,10 +32,12 @@ impl Engine {
         }
     }
 
+    /// 推进一次连接检查。
     pub fn tick(&mut self, retry: bool) -> Connection {
         self.tick_with(retry, Client::status, spawn)
     }
 
+    /// 以可注入的探测与启动逻辑推进连接检查。
     fn tick_with(
         &mut self,
         retry: bool,
@@ -97,6 +100,7 @@ impl Engine {
     }
 }
 
+/// 启动自身的后台索引进程。
 fn spawn(client: &Client) -> Result<Child, Failure> {
     let exe = std::env::current_exe().map_err(|e| Failure::new("ENGINE_LAUNCH", e.to_string()))?;
     let mut command = Command::new(exe);
@@ -119,6 +123,7 @@ fn spawn(client: &Client) -> Result<Child, Failure> {
 }
 
 #[cfg(windows)]
+/// 按平台启动正式服务或磁盘索引预览。
 fn start_backend(mut cfg: config::Config) -> diskseek::error::Result<String> {
     cfg.socket_path = "diskseek-preview-ui".into();
     let home = diskseek::data::expand("~/.diskseek/disk-index")?;
@@ -126,10 +131,14 @@ fn start_backend(mut cfg: config::Config) -> diskseek::error::Result<String> {
 }
 
 #[cfg(not(windows))]
+/// 按平台启动正式服务或磁盘索引预览。
 fn start_backend(cfg: config::Config) -> diskseek::error::Result<String> {
     diskseek::serve::start(cfg)
 }
 
+/// 以后台进程模式运行索引服务。
+/// # Errors
+/// 索引进程启动或连接失败时转成界面失败。
 pub fn run_worker(path: Option<&str>) -> diskseek::error::Result<()> {
     let mut cfg = config::load(path)?;
     if cfg.roots.is_empty() {
@@ -154,8 +163,10 @@ pub fn run_worker(path: Option<&str>) -> diskseek::error::Result<()> {
 }
 
 #[cfg(windows)]
+/// 枚举本机固定磁盘作为默认索引根。
 fn default_roots() -> Vec<String> {
     unsafe extern "system" {
+        /// 读取逻辑驱动器位图。
         fn GetLogicalDrives() -> u32;
         fn GetDriveTypeW(root: *const u16) -> u32;
     }
@@ -172,6 +183,7 @@ fn default_roots() -> Vec<String> {
 }
 
 #[cfg(not(windows))]
+/// 枚举本机固定磁盘作为默认索引根。
 fn default_roots() -> Vec<String> {
     diskseek::data::expand("~").into_iter().collect()
 }
@@ -180,6 +192,7 @@ fn default_roots() -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// 构造测试用客户端。
     fn client(attach_only: bool) -> Client {
         Client {
             socket: String::new(),
@@ -189,6 +202,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证复用已有服务不再启动。
     fn reuses_existing_index_without_launching_another() {
         let connected = Status {
             state: "ready".into(),
@@ -208,10 +222,12 @@ mod tests {
     }
 
     #[test]
+    /// 验证仅在缺失时启动且重试需用户操作。
     fn autostarts_only_when_missing_and_only_retries_after_user_action() {
         fn missing(_: &Client) -> Result<Status, Failure> {
             Err(Failure::new("SERVICE_NOT_RUNNING", "missing"))
         }
+        /// 模拟启动失败。
         fn launch_fails(_: &Client) -> Result<Child, Failure> {
             Err(Failure::new("ENGINE_LAUNCH", "launch failed"))
         }

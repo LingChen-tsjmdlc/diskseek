@@ -31,13 +31,16 @@ struct FanotifyEventMetadata {
 }
 
 unsafe extern "C" {
+    /// 初始化 fanotify 实例。
     fn fanotify_init(flags: u32, event_f_flags: u32) -> i32;
     fn fanotify_mark(fd: i32, flags: u32, mask: u64, dirfd: i32,
         pathname: *const c_char) -> i32;
+    /// 读取通知。
     fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
 }
 
+/// 在指定根目录上启动监听线程。
 fn watch(fd: i32, tx: Sender<FsEvent>, reason: Arc<Mutex<Option<String>>>) {
     let mut buf = vec![0u8; 65536];
     loop {
@@ -87,6 +90,7 @@ pub struct LinuxCollector {
 }
 
 impl NativeCollector for LinuxCollector {
+    /// 取出本轮事件。
     fn poll(&mut self) -> Result<Vec<FsEvent>> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() { out.push(ev); }
@@ -94,15 +98,20 @@ impl NativeCollector for LinuxCollector {
         Ok(out)
     }
 
+    /// 返回采集器名称。
     fn name(&self) -> &'static str {
         "Linux 全挂载点监听"
     }
 
+    /// 返回降级原因。
     fn degraded_reason(&self) -> Option<String> {
         self.reason.lock().ok().and_then(|g| g.clone())
     }
 }
 
+/// 创建采集器。
+/// # Errors
+/// fanotify 初始化或监听失败时返回错误。
 pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
     let fd = unsafe { fanotify_init(FAN_CLASS_NOTIF, O_RDONLY) };
     if fd < 0 {

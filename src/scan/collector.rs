@@ -4,14 +4,19 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 给出当前采集时间。
 fn stamp(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// 规范化采集到的路径。
 fn normalize(p: &str) -> String {
     p.replace('\\', "/")
 }
 
+/// 读取各根目录的修改时间。
+/// # Errors
+/// 根目录状态读取失败时返回错误。
 pub fn dir_mtimes(roots: &[String], excludes: &[String]) -> Result<HashMap<String, i64>, String> {
     let mut out = HashMap::new();
     let mut stack: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
@@ -42,6 +47,7 @@ pub struct Collector {
 }
 
 impl Collector {
+    /// 创建快速检查采集器。
     pub fn new(roots: Vec<String>, excludes: Vec<String>) -> Self {
         Self {
             roots,
@@ -52,6 +58,9 @@ impl Collector {
         }
     }
 
+    /// 按目录修改时间产出变更记录。
+    /// # Errors
+    /// 根目录状态读取失败时返回错误。
     pub fn poll(&mut self) -> Result<Vec<FsEvent>, String> {
         let current = dir_mtimes(&self.roots, &self.excludes)?;
         if !self.initialized {

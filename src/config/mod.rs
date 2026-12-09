@@ -1,3 +1,4 @@
+pub mod data;
 use crate::error::{AppError, Result};
 use std::fs;
 use std::path::Path;
@@ -29,6 +30,7 @@ pub struct Config {
 }
 
 impl Default for Config {
+    /// 给出默认配置。
     fn default() -> Self {
         Self {
             roots: Vec::new(),
@@ -64,10 +66,12 @@ enum Val {
     List(Vec<String>),
 }
 
+/// 构造配置解析错误。
 fn err(line_no: usize, key: &str, why: &str) -> AppError {
     AppError::new("CONFIG_INVALID", format!("第 {} 行 {}：{}", line_no, key, why))
 }
 
+/// 去掉 TOML 行内注释。
 fn strip_comment(line: &str) -> &str {
     let mut in_string = false;
     let mut escaped = false;
@@ -85,6 +89,7 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// 解析带引号的字符串值。
 fn parse_string(v: &str, line_no: usize, key: &str) -> Result<String> {
     let mut chars = v.chars();
     if chars.next() != Some('"') {
@@ -113,6 +118,7 @@ fn parse_string(v: &str, line_no: usize, key: &str) -> Result<String> {
     Ok(out)
 }
 
+/// 按类型解析配置值。
 fn parse_value(raw: &str, line_no: usize, key: &str) -> Result<Val> {
     let v = raw.trim();
     if v.starts_with('"') {
@@ -139,6 +145,7 @@ fn parse_value(raw: &str, line_no: usize, key: &str) -> Result<Val> {
     }
 }
 
+/// 校验正整数配置。
 fn positive(n: i64, line_no: usize, key: &str) -> Result<u64> {
     if n <= 0 {
         return Err(err(line_no, key, "这里要是大于 0 的整数"));
@@ -146,6 +153,7 @@ fn positive(n: i64, line_no: usize, key: &str) -> Result<u64> {
     Ok(n as u64)
 }
 
+/// 把 TOML 文本应用到配置。
 fn apply_toml(cfg: &mut Config, text: &str) -> Result<()> {
     let mut section = String::new();
     for (idx, line) in text.lines().enumerate() {
@@ -202,6 +210,9 @@ fn apply_toml(cfg: &mut Config, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// 加载配置并确保相关目录可写。
+/// # Errors
+/// 配置不存在、不可读或取值非法时返回错误。
 pub fn load(path: Option<&str>) -> Result<Config> {
     if path.is_none() { crate::data::ensure()?; }
     let cfg = load_readonly(path)?;
@@ -212,6 +223,9 @@ pub fn load(path: Option<&str>) -> Result<Config> {
     Ok(cfg)
 }
 
+/// 只读取配置，不创建任何目录或文件。
+/// # Errors
+/// 配置不存在、不可读或取值非法时返回错误。
 pub fn load_readonly(path: Option<&str>) -> Result<Config> {
     let mut cfg = Config::default();
     let default_path = crate::data::config_path()?;
@@ -239,6 +253,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证空数组与布尔项覆盖默认值。
     fn empty_excludes_and_boolean_options_override_defaults() {
         let mut cfg = Config::default();
         apply_toml(&mut cfg, "[scope]\nexcludes = []\n[freshness]\nlow_priority = false\nquick_check_on_start = false\n[collection]\nindex_extra_fields = true\n").unwrap();
@@ -247,6 +262,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证非法间隔与安全项被拒。
     fn rejects_invalid_intervals_and_security_overrides() {
         let mut cfg = Config::default();
         assert_eq!(apply_toml(&mut cfg, "[freshness]\npoll_interval_secs = 0").unwrap_err().code,

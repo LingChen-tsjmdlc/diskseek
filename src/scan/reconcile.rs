@@ -4,12 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 把系统时间转成 Unix 秒。
 fn unix_secs(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
 
+/// 按通配符判断路径是否命中。
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     if !pattern.contains('*') && !pattern.contains('\\') && !path.contains('\\') { return pattern==path; }
     if let Some(component) = pattern.strip_prefix("**/").and_then(|p| p.strip_suffix("/**")) {
@@ -29,6 +31,7 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     }
     let p: Vec<char> = pattern.replace('\\', "/").chars().collect();
     let s: Vec<char> = path.replace('\\', "/").chars().collect();
+    /// glob 的递归匹配核心。
     fn m(p: &[char], s: &[char]) -> bool {
         if p.is_empty() { return s.is_empty(); }
         if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
@@ -54,11 +57,15 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     m(&p, &s)
 }
 
+/// 按路径读取元数据构造条目。
 fn entry_from(path: &Path, parent_mtime: i64) -> Option<Entry> {
     entry_with_metadata(path, parent_mtime, &fs::metadata(path).ok()?)
 }
 
 #[cfg(windows)]
+/// 重新核对单个路径并返回最新条目。
+/// # Errors
+/// 目录不可读或条目元数据无效时返回错误。
 pub(crate) fn refresh_entry(path: &str, extra: bool) -> Result<Option<Entry>> {
     if path.rsplit('/').next().is_some_and(|name| name.starts_with('$')) { return Ok(None); }
     let path = directory_path(path);
@@ -73,6 +80,7 @@ pub(crate) fn refresh_entry(path: &str, extra: bool) -> Result<Option<Entry>> {
     Ok(entry_with_metadata(&path,parent_mtime,&meta).map(|mut entry| { if entry.is_dir {entry.size=0;} entry }))
 }
 
+/// 把路径与元数据组装成条目。
 fn entry_with_metadata(path: &Path, parent_mtime: i64, meta: &fs::Metadata) -> Option<Entry> {
     #[cfg(windows)]
     let path_str = crate::platform::usn::disk_path(&path.to_string_lossy());
@@ -100,6 +108,7 @@ pub struct ScanOutcome {
     pub degraded_volumes: Vec<String>,
 }
 
+/// 全量扫描所有根目录。
 pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
                  progress: Option<&crate::progress::Progress>, low_priority: bool)
     -> Result<ScanOutcome>
@@ -110,6 +119,7 @@ pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
     full_scan_range(roots, excludes, mft_first, progress, low_priority, 0, 10_000 - crate::progress::WEIGHT_SAVE)
 }
 
+/// 全量扫描指定范围的根目录。
 pub fn full_scan_range(roots: &[String], excludes: &[String], mft_first: bool,
                        progress: Option<&crate::progress::Progress>, low_priority: bool,
                        start: u64, weight: u64) -> Result<ScanOutcome> {
@@ -166,12 +176,14 @@ pub fn full_scan_range(roots: &[String], excludes: &[String], mft_first: bool,
     })
 }
 
+/// 遍历目录树并收集条目。
 pub fn walk(roots: &[String], excludes: &[String],
             progress: Option<&crate::progress::Progress>) -> Result<Index> {
     walk_range(roots, excludes, progress, 0,
         crate::progress::WEIGHT_READ_MFT + crate::progress::WEIGHT_EXPAND)
 }
 
+/// 遍历指定范围的根目录。
 fn walk_range(roots: &[String], excludes: &[String],
               progress: Option<&crate::progress::Progress>, base: u64, weight: u64) -> Result<Index> {
     if roots.is_empty() {
@@ -221,7 +233,10 @@ fn walk_range(roots: &[String], excludes: &[String],
 /// Streaming fallback used by the isolated disk experiment. Keep one directory
 /// iterator per depth rather than retaining the whole pending directory list.
 #[cfg(windows)]
+/// # Errors
+/// 目录不可读或条目元数据无效时返回错误。
 pub(crate) fn walk_stream(roots: &[String], excludes: &[String], mut put: impl FnMut(Entry) -> Result<()>) -> Result<()> {
+    /// 打开一个目录用于遍历。
     fn open(dir: &Path) -> Result<(fs::ReadDir, i64)> {
         let meta = fs::symlink_metadata(dir).map_err(|e| AppError::new("PERMISSION_DENIED", format!("{}：{e}",dir.display())))?;
         if !meta.is_dir() || metadata_is_link(&meta) { return Err(AppError::new("INVALID_ARGUMENT","扫描根不能是目录链接")); }
@@ -255,10 +270,12 @@ pub(crate) fn walk_stream(roots: &[String], excludes: &[String], mut put: impl F
     Ok(())
 }
 
+/// 判断路径是否为目录链接。
 pub fn is_directory_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| metadata_is_link(&meta))
 }
 
+/// 判断元数据是否为链接。
 fn metadata_is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -269,6 +286,7 @@ fn metadata_is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// 把索引路径转成系统路径。
 pub(crate) fn directory_path(dir: &str) -> PathBuf {
     #[cfg(windows)]
     if dir.len() == 2 && dir.ends_with(':') { return PathBuf::from(format!("{dir}/")); }
@@ -278,6 +296,7 @@ pub(crate) fn directory_path(dir: &str) -> PathBuf {
 }
 
 // 与全量遍历一样：排除一个目录时，不再读取它下面的内容。
+/// 判断路径是否命中排除规则。
 pub fn excluded_path(path: &str, excludes: &[String]) -> bool {
     let mut current = path;
     loop {
@@ -288,6 +307,9 @@ pub fn excluded_path(path: &str, excludes: &[String]) -> bool {
     }
 }
 
+/// 重新扫描一棵子树。
+/// # Errors
+/// 目录不可读或条目元数据无效时返回错误。
 pub fn refresh_tree(root: &str, excludes: &[String]) -> std::io::Result<Vec<Entry>> {
     use std::io::ErrorKind::NotFound;
     let mut stack = vec![directory_path(root)];
@@ -322,12 +344,18 @@ pub fn refresh_tree(root: &str, excludes: &[String]) -> std::io::Result<Vec<Entr
     Ok(found)
 }
 
+/// 列出单个目录的条目。
+/// # Errors
+/// 目录不可读或条目元数据无效时返回错误。
 pub fn list_dir(dir: &str, excludes: &[String]) -> std::result::Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     list_dir_stream(dir, excludes, |entry| { entries.push(entry); Ok(()) }).map_err(|e|e.message)?;
     Ok(entries)
 }
 
+/// 流式列出单个目录。
+/// # Errors
+/// 目录不可读或条目元数据无效时返回错误。
 pub(crate) fn list_dir_stream(dir: &str, excludes: &[String], mut put: impl FnMut(Entry)->Result<()>) -> Result<()> {
     let p = directory_path(dir);
     let p = p.as_path();
@@ -360,6 +388,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证排除规则只命中后代。
     fn exclusion_matches_descendants_not_the_component_itself() {
         assert!(glob_match("**/.git/**", "C:/src/.git/index"));
         assert!(glob_match("**/node_modules/**", "C:\\src\\node_modules\\lib.js"));

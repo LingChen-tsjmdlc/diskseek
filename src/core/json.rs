@@ -11,6 +11,7 @@ pub enum Json {
 }
 
 impl Json {
+    /// 把值序列化成 JSON 文本。
     pub fn text(&self) -> String {
         match self {
             Json::S(v) => quote(v),
@@ -32,6 +33,7 @@ impl Json {
         }
     }
 
+    /// 按键取对象字段。
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::O(f) => f.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -39,10 +41,12 @@ impl Json {
         }
     }
 
+    /// 取字符串值。
     pub fn as_str(&self) -> Option<&str> {
         match self { Json::S(s) => Some(s), _ => None }
     }
 
+    /// 取整数值。
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Json::I(n) => Some(*n),
@@ -51,11 +55,13 @@ impl Json {
         }
     }
 
+    /// 取布尔值。
     pub fn as_bool(&self) -> Option<bool> {
         match self { Json::B(b) => Some(*b), _ => None }
     }
 
     #[allow(dead_code)]
+    /// 取浮点值。
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Json::F(v) => Some(*v),
@@ -66,6 +72,7 @@ impl Json {
     }
 }
 
+/// 转义并加引号输出字符串。
 fn quote(v: &str) -> String {
     let mut out = String::with_capacity(v.len() + 2);
     out.push('"');
@@ -84,6 +91,9 @@ fn quote(v: &str) -> String {
     out
 }
 
+/// 解析一行 JSON 文本。
+/// # Errors
+/// 输入不是合法 JSON 时返回解析错误。
 pub fn parse(s: &str) -> std::result::Result<Json, String> {
     let mut p = Parser { b: s.as_bytes(), i: 0 };
     p.ws();
@@ -101,6 +111,7 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    /// 跳过空白字符。
     fn ws(&mut self) {
         while self.i < self.b.len()
             && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
@@ -109,10 +120,12 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// 查看当前字符但不推进。
     fn peek(&self) -> Option<u8> {
         self.b.get(self.i).copied()
     }
 
+    /// 解析字面量 true/false/null。
     fn lit(&mut self, word: &[u8]) -> std::result::Result<(), String> {
         if self.i + word.len() > self.b.len()
             || &self.b[self.i..self.i + word.len()] != word
@@ -123,6 +136,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// 解析字符串字面量。
     fn string(&mut self) -> std::result::Result<String, String> {
         if self.peek() != Some(b'"') {
             return Err("这里要是带引号的字符串".into());
@@ -168,6 +182,7 @@ impl<'a> Parser<'a> {
         String::from_utf8(buf).map_err(|_| "字符串不是有效 UTF-8".into())
     }
 
+    /// 解析数字字面量。
     fn number(&mut self) -> std::result::Result<Json, String> {
         let start = self.i;
         while self.i < self.b.len()
@@ -190,6 +205,7 @@ impl<'a> Parser<'a> {
         Err("不支持的数字写法".into())
     }
 
+    /// 解析对象。
     fn object(&mut self) -> std::result::Result<Json, String> {
         self.i += 1;
         let mut fields: Vec<(String, Json)> = Vec::new();
@@ -218,6 +234,7 @@ impl<'a> Parser<'a> {
         Ok(Json::O(fields))
     }
 
+    /// 解析数组。
     fn array(&mut self) -> std::result::Result<Json, String> {
         self.i += 1;
         let mut items = Vec::new();
@@ -238,6 +255,7 @@ impl<'a> Parser<'a> {
         Ok(Json::A(items))
     }
 
+    /// 按首字符分派解析任意值。
     fn value(&mut self) -> std::result::Result<Json, String> {
         self.ws();
         match self.peek().ok_or("JSON 提前结束")? {
@@ -258,6 +276,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证浮点数保留两位小数。
     fn float_keeps_two_decimals() {
         assert_eq!(Json::F(37.42).text(), "37.42");
         assert_eq!(Json::F(100.0).text(), "100.00");
@@ -265,6 +284,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证浮点值解析后再序列化一致。
     fn float_roundtrip() {
         let parsed = parse("37.42").unwrap();
         assert_eq!(parsed.as_f64(), Some(37.42));

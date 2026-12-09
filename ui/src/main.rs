@@ -9,6 +9,7 @@ use diskseek::{config, data, ipc, json};
 
 use gpui_kit::*;
 
+/// 界面入口；带 --index-worker 时转为后台索引进程。
 fn main() {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("--index-worker") {

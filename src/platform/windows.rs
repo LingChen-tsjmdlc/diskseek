@@ -23,30 +23,39 @@ const NOTIFY_FLAGS: u32 = 0x00000053;
 struct Overlapped { internal: usize, internal_high: usize, offset: u32, offset_high: u32, event: Handle }
 
 unsafe extern "system" {
+    /// 打开目录句柄。
     fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
         disp: u32, flags: u32, template: Handle) -> Handle;
+    /// 订阅目录递归变更。
     fn ReadDirectoryChangesW(h: Handle, buf: *mut u8, len: u32, subtree: i32,
         flags: u32, returned: *mut u32, overlapped: *mut c_void,
         completion: *mut c_void) -> i32;
+    /// 创建重叠 IO 事件。
     fn CreateEventW(sec: *mut c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
     fn ResetEvent(event: Handle) -> i32;
+    /// 读取重叠 IO 结果。
     fn GetOverlappedResult(h: Handle, overlapped: *mut Overlapped, returned: *mut u32, wait: i32) -> i32;
     fn CloseHandle(h: Handle) -> i32;
+    /// 读取最近的系统错误码。
     fn GetLastError() -> u32;
     fn GetCurrentThread() -> Handle;
+    /// 设置线程优先级。
     fn SetThreadPriority(h: Handle, priority: i32) -> i32;
 }
 
+/// 把路径转成 UTF-16 并补结尾零。
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 把根目录与相对名拼成完整路径。
 fn full_path(root: &str, rel: &str) -> PathBuf {
     let base = root.replace('\\', "/");
     let rel = rel.replace('\\', "/");
     PathBuf::from(format!("{}/{}", base.trim_end_matches('/'), rel))
 }
 
+/// 解析通知缓冲区中的文件名。
 fn decode_name(buf: &[u8]) -> String {
     let units: Vec<u16> = buf.chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
@@ -62,6 +71,7 @@ struct WatchFilter {
 }
 
 impl WatchFilter {
+    /// 构造路径排除过滤器。
     fn new(cfg: &Config) -> Self {
         let key = |path: &str| Self::key(Path::new(path));
         let mut trees: Vec<_> = crate::data::root().ok().map(|p| Self::key(&p)).into_iter().collect();
@@ -74,17 +84,20 @@ impl WatchFilter {
         Self { trees, files }
     }
 
+    /// 把路径转成比较用的键。
     fn key(path: &Path) -> PathBuf {
         let absolute = if path.is_absolute() { None } else { std::path::absolute(path).ok() };
         let path = absolute.as_deref().unwrap_or(path);
         PathBuf::from(super::usn::disk_path(&path.to_string_lossy()).to_lowercase())
     }
 
+    /// 判断路径是否应被忽略。
     fn ignore(&self, path: &Path) -> bool {
         let path = Self::key(path);
         self.trees.iter().any(|dir| path.starts_with(dir)) || self.files.contains(&path)
     }
 
+    /// 判断事件是否落在监听范围。
     fn filter(&self, event: FsEvent) -> Option<FsEvent> {
         match event {
             FsEvent::Created(ref p) | FsEvent::Deleted(ref p) | FsEvent::Modified(ref p) | FsEvent::Dirty(ref p)
@@ -100,6 +113,7 @@ impl WatchFilter {
     }
 }
 
+/// 估算事件占用的队列预算。
 fn event_bytes(e:&FsEvent)->usize {
     std::mem::size_of::<FsEvent>() + match e {
         FsEvent::Created(p)|FsEvent::Deleted(p)|FsEvent::Modified(p)|FsEvent::Dirty(p)=>p.as_os_str().len(),
@@ -115,6 +129,7 @@ enum EventSender {
 }
 
 impl EventSender {
+    /// 投递事件并在队列满时标记丢失。
     fn send(&self, event:FsEvent)->std::result::Result<(),()> {
         match self {
             Self::Unlimited(tx)=>tx.send(event).map_err(|_|()),
@@ -141,6 +156,7 @@ impl EventSender {
     }
 }
 
+/// 在一个根目录上启动递归监听线程。
 fn watch_root(root: String, tx: EventSender, reason: Arc<Mutex<Option<String>>>, ready: Sender<()>,
               filter: Arc<WatchFilter>) {
     let name = wide(&root);
@@ -230,6 +246,7 @@ pub struct WindowsCollector {
 }
 
 impl NativeCollector for WindowsCollector {
+    /// 取出本轮通知，队列丢失时追加全量重扫标记。
     fn poll(&mut self) -> Result<Vec<FsEvent>> {
         // Cap work per poll, not the queue contents. Pending notifications are
         // still in the channel; only Windows can tell us that it lost them.
@@ -239,19 +256,25 @@ impl NativeCollector for WindowsCollector {
         Ok(events)
     }
 
+    /// 返回采集器名称。
     fn name(&self) -> &'static str {
         "Windows 读取目录变更接口（递归监视）"
     }
 
+    /// 返回降级原因。
     fn degraded_reason(&self) -> Option<String> {
         self.reason.lock().ok().and_then(|g| g.clone())
     }
 }
 
+/// 创建无上限的原生采集器。
+/// # Errors
+/// 原生监听初始化或句柄创建失败时返回错误。
 pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> { create_inner(cfg,false) }
 
 pub(crate) fn create_bounded(cfg: &Config) -> Result<Box<dyn NativeCollector>> { create_inner(cfg,true) }
 
+/// 按上限设置创建采集器并等待首个监听就绪。
 fn create_inner(cfg: &Config, bounded:bool) -> Result<Box<dyn NativeCollector>> {
     let lost=Arc::new(AtomicBool::new(false));
     let (tx,rx,bytes)=if bounded {
@@ -284,6 +307,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证创建后首个监听已就绪。
     fn create_returns_after_the_first_watch_is_armed() {
         let root = std::env::temp_dir().join(format!("diskseek-watch-test-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
@@ -308,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证大队列保序且不误报丢失。
     fn large_queue_preserves_order_and_does_not_invent_notification_loss() {
         let (tx, rx) = mpsc::channel();
         let mut watch = WindowsCollector { rx, reason: Default::default(), lost:Default::default(),bytes:None };
@@ -330,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证队列满时仍能报告丢失。
     fn bounded_watch_reports_dropped_notifications_even_without_room_for_marker() {
         let (send,rx)=mpsc::sync_channel(1);
         let lost=Arc::new(AtomicBool::new(false));
@@ -344,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证自身文件过滤不误伤邻居。
     fn own_files_are_filtered_without_hiding_neighbors_or_rename_destinations() {
         let cfg = Config { state_dir: "C:/cache/diskseek".into(), snapshot_path: "D:/data/index.snap".into(),
             service_record_path: "D:/data/changes.log".into(), ..Config::default() };
@@ -366,6 +393,7 @@ mod tests {
 // 磁盘空闲时仍能跑满，繁忙时自动让路，所以既快又不卡。
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 
+/// 验证后台线程降优先级。
 pub fn lower_priority() -> bool {
     unsafe {
         let h = GetCurrentThread();

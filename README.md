@@ -1,314 +1,196 @@
 # diskseek
 
-敲几个字，立刻列出整块磁盘里名字匹配的文件。这是一个独立的全盘文件名秒搜工具。
+A standalone filename index and search tool for whole disks.
 
-## 它是什么
+[![Version](https://img.shields.io/badge/version-0.1.1-blue.svg)](VERSION) [![Rust](https://img.shields.io/badge/rust-2024-orange.svg)](Cargo.toml) [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-green.svg)]
 
-一个独立的小程序，自己建一份全盘文件名清单（下面叫「索引」），自己保持这份清单和磁盘一致，自己回答查询。
+English | [中文](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.zh-CN.md) | [日本語](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.ja.md) | [한국어](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.ko.md) | [Español](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.es.md) | [Français](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.fr.md) | [Deutsch](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.de.md) | [Русский](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.ru.md) | [Português (BR)](https://github.com/LingChen-tsjmdlc/diskseek/blob/main/docs/readme/README.pt-BR.md)
 
-它只记文件名、路径、大小、修改时间，**不读文件内容**，也不做全文检索。Windows、Linux、苹果系统各出一个可执行文件，用法一样，结果字段一样。
+```powershell
+diskseek search --text readme
+```
 
-调用它的程序不需要知道索引器内部有几层、跑在哪个系统。
+## Features
 
-## Windows 桌面界面
+- **Double-click and search** — A single Windows exe reuses or starts the index service, and the window follows the system light/dark theme.
+- **Results as you type** — Paged results, column sorting, a type filter and a right-click menu to open or copy a path.
+- **Every drive in one list** — All configured volumes share one index; Windows covers local fixed drives by default.
+- **CLI and scripts included** — Seven actions for build, serve, search, status, rescan, shutdown and bench, over the same local channel.
+- **Honest status** — Two-decimal progress, a live object count, and the collector mode, degradation reason and elevation state in `status`.
+- **Open source and buildable** — MIT / Apache-2.0, with the desktop app and CLI sharing one codebase; CLI and service cover Windows, macOS and Linux, the desktop app is Windows for now.
+- **Names only** — File contents are never read; this is not full-text search.
 
-双击 `diskseek-ui.exe` 即可使用，无需另开终端启动 `diskseek serve`。程序会复用已运行的索引；没有时自动启动后台索引进程。第一次建索引时可以先输入关键词，完成后结果会自动显示。窗口跟随 Windows 的应用亮暗主题，切换后无需重启。
+## Quick start
 
-从源码开发时，在仓库根目录用 PowerShell 运行：
+On Windows, double-click `diskseek-ui.exe`. It reuses a running index service,
+or starts one in the background. You can type while the first index is being
+built; results appear when it is ready. The window follows the Windows light
+and dark theme without a restart. Closing the window leaves the index service
+running.
+
+From a terminal:
+
+```powershell
+diskseek build --root C:/
+diskseek serve
+diskseek search --text readme
+```
+
+`build` writes the first index, `serve` keeps it fresh and answers queries, and
+`search` connects to the running service. Without a running service, `search`
+reports `SERVICE_NOT_RUNNING` instead of silently returning stale data.
+
+## The seven actions
+
+| Action     | What it does                                             |
+| ---------- | -------------------------------------------------------- |
+| `build`    | Walks the roots and writes an index snapshot             |
+| `serve`    | Runs in the background, watches changes, answers queries |
+| `search`   | Runs one query                                           |
+| `status`   | Reports state, progress, index size and collector mode   |
+| `rescan`   | Requests a fresh reconciliation                          |
+| `shutdown` | Stops the resident service                               |
+| `bench`    | Times repeated queries                                   |
+
+Two more commands are **experimental** and only on Windows: `index-lab` builds
+or inspects an on-disk SQLite index, and `serve-disk-preview` starts a separate
+service that uses it. They use their own socket and data directory and do not
+replace the default service.
+
+## Configuration
+
+The default file lives at `~/.diskseek/config.toml`. `~` means the current
+user's home directory.
+
+```toml
+roots = ["C:/", "D:/"]
+excludes = ["**/.git/**", "**/node_modules/**"]
+low_priority = true
+mft_first = true
+native_collector = true
+reconcile_interval_secs = 300
+```
+
+| Key                       | Default                             | Meaning                                              |
+| ------------------------- | ----------------------------------- | ---------------------------------------------------- |
+| `roots`                   | empty (Windows: local fixed drives) | Directories to index                                 |
+| `excludes`                | `**/.git/**`, `**/node_modules/**`  | Patterns to skip                                     |
+| `snapshot_path`           | `~/.diskseek/index/index.snap`      | Index snapshot, with an A/B slot                     |
+| `socket_path`             | `~/.diskseek/diskseek.sock`         | Local channel between UI, CLI and service            |
+| `service_record_path`     | `~/.diskseek/changes.log`           | Change journal outside the snapshot                  |
+| `state_dir`               | `~/.diskseek/state`                 | Working state                                        |
+| `reconcile_interval_secs` | `300`                               | Background reconciliation interval                   |
+| `poll_interval_secs`      | `2`                                 | Poll interval for the fallback collector             |
+| `low_priority`            | `true`                              | Put scan threads in Windows background mode          |
+| `mft_first`               | `true`                              | Prefer the NTFS master file table for the first scan |
+| `native_collector`        | `true`                              | Use OS change notifications                          |
+| `index_extra_fields`      | `false`                             | Store size and modification time                     |
+| `default_limit`           | `100`                               | Result page size                                     |
+
+Use `--config <path>` to point at another file, and `--socket <path>` to attach
+to an existing service without starting one.
+
+## How the index stays fresh
+
+The first scan prefers the Windows **master file table** (a quick list of names
+the NTFS volume already maintains). File attributes are read in batches per
+directory, and directory reading is layered and concurrent. If a volume cannot
+be read that way, only that volume falls back to walking directories.
+
+After that, each NTFS volume has its own **change journal**. A volume whose
+journal is intact replays only what changed; a volume with a broken journal, a
+swapped disk, or an unresolvable change rescans only its own roots. The journal
+position is stored in the same snapshot as the index. On macOS the collector
+uses file system events; on Linux it listens on mount points. `status` tells you
+which collector is active through `collector_mode` and `degraded_reason`.
+
+The executable requests `highestAvailable` on Windows. With enough rights it
+reads the master file table; a standard user falls back to directory walking.
+`status` reports the actual state in `elevated`.
+
+## Status and errors
+
+| Field or code         | Meaning                                                    |
+| --------------------- | ---------------------------------------------------------- |
+| `state`               | `building`, `catching_up`, `ready`, `degraded` or `failed` |
+| `fresh`               | Whether the index has caught up with change notifications  |
+| `progress`            | Current stage and a two-decimal percentage                 |
+| `file_count`          | Number of indexed objects, refreshed from the live index   |
+| `SERVICE_NOT_RUNNING` | No resident service on the channel                         |
+| `INDEX_BUILDING`      | The first index is not ready yet                           |
+| `NEED_FULL_RESCAN`    | The journal can no longer prove a safe catch-up            |
+
+More detail on fields and checks: [Interface notes](docs/接口说明.md).
+
+## Windows desktop app
+
+The window has a search box, a result table and a status bar. The result table
+supports paging, sorting by column, a type filter (all / files / folders), and
+a right-click menu to open or copy a path. The status bar shows the live object
+count without reloading the table, so scrolling and selection survive indexing
+updates.
+
+Build it from source at the repository root:
 
 ```powershell
 cargo run --manifest-path .\ui\Cargo.toml --locked
 ```
 
-已有配置时沿用它指定的索引范围；没配范围时，Windows 默认索引本机固定磁盘，不含网络盘和可移动盘。默认以当前权限运行，无需管理员确认；拿不到磁盘底层访问权限时，改用目录遍历，首建可能更慢。索引完成后，关闭窗口不会关闭索引进程，下次打开可复用。用 `-- --config <配置路径>` 可选配置；显式提供 `-- --socket <通道路径>` 时只连接既有服务，不自动启动。
+The UI is a separate crate (`ui/`) that links the same `diskseek` library as
+the CLI. It depends on `gpui-kit` 0.12.0.
 
-## 现在到哪一步了
+## Building from source
 
-七个动作（`build` / `serve` / `search` / `status` / `rescan` / `shutdown` / `bench`）都已落地并实跑验证：`serve` 起本地通道，启动即全量对账、后台定时对账，采集层订阅各系统原生变化通知；`search` 默认连它拿准结果，连不上明确报 `SERVICE_NOT_RUNNING`。
-
-Windows x64 已构建并实测。使用真实主目录（约 171 万条、默认排除规则）验证过：首次建索引未完成时查询返回 `INDEX_BUILDING`；后台进度跑到 `100.00` 后可查询，`shutdown` 正常退出。完整的范围、耗时与未验证项见 [构建与贡献](docs/构建与贡献.md)。
-
-**原生采集层已接上**：Windows 走读取目录变更接口（递归监视），macOS 走文件系统事件、Linux 走全挂载点监听，三段代码按系统分别编译，上层只认同一种变化事件；`status` 的 `collector_mode` 和 `degraded_reason` 会写明当前用的是哪一种、有没有降级。
-
-**Windows 重启后按盘补索引**：C 盘、D 盘各有自己的变更日志。日志还齐的盘只补变化；日志断了、盘换了，或无法判断哪些条目要改时，只重扫那个盘配置的目录。每个盘读到哪儿，跟索引存在同一份快照里。实时监听的 `changes.log` 不是 Windows 关停期间的日志。其他平台的采集与服务说明见 [接口说明](docs/接口说明.md)。
-
-**首次扫描优先用主文件表**：`build` 和后台对账按卷读取文件名清单；普通文件属性尽量按目录批量取，特殊路径仍逐项处理，不读文件内容。目录读取按层并发，线程数跟着 CPU 核数走（封顶 16 路）。哪个卷不能走主文件表，哪个卷才退回遍历，`status` 会列出它。
-
-**权限在进程启动就要**：可执行文件嵌入 `highestAvailable` 清单，能提权就提权，标准用户拿不到才以普通权限跑；运行时还会兜底申请一次，实在拿不到才跳过主文件表、退化到遍历式并在 `status` 里标 `degraded`。`status` 的 `elevated` 会如实显示当前是否拿到最高权限。从旧版升级时会重建一次索引，不需要手动删除旧快照。
-
-**扫盘时不会卡住你**：默认 `low_priority = true`，所有读目录的线程都进 Windows 后台模式（CPU 和磁盘 IO 同时降到最低优先级）。磁盘空闲时照样跑满，你在用电脑时它自动让路。实测同一台机器、同一时段，扫描期间系统磁盘队列长度平均 **0.17**（普通优先级是 0.50，空载是 0.00）。
-
-**性能实测**（Windows 发布版，同一台机器，`C:` 是固态盘）：
-
-| 场景 | 条数 | 默认（不打扰） | `low_priority = false`（跑满） |
-| --- | --- | --- | --- |
-| 主目录 `~` | 171.1 万 | **53.0 秒** | **26.6 秒** |
-| 整盘 `C:/` | 245.0 万 | **89.9 秒** | **33.4 秒** |
-
-主目录这一项优化前是 94.3 秒，整盘旧记录是 74.10 秒。提速来自把目录读取改成按层并发（整盘取属性 70.8 → 14.9 秒）和去掉一遍只为算进度分母的空遍历。剩余时间的大头是读磁盘总表（整盘约 14.7 秒），这部分省不掉：要索引 245 万条，就得先把整卷总表顺序读一遍。
-
-5 秒是已有快照、日志完整时的追平目标，不是首次扫描或重扫的时间承诺。
-
-凡是没有实测过的条目一律标「未验证」，不写「达标」。依据：本机实测输出（亲手跑）。命令命名按重新设计后的口径；结果字段、错误码沿用开发任务书第 5 节的约定。
-
-## 七个动作
-
-| 动作                | 干什么                                           | 什么时候用                     |
-| ------------------- | ------------------------------------------------ | ------------------------------ |
-| `diskseek build`    | 把根目录整个走一遍，写出索引快照                 | 第一次用，或者快照坏了         |
-| `diskseek serve`    | 一直开着，盯着磁盘变化并回答查询                 | **日常运行，这是主路径**       |
-| `diskseek search`   | 查一次                                           | 临时查、脚本里查               |
-| `diskseek status`   | 问常驻的状态、条数、是否追平                     | 排障、看采集器在不在跑         |
-| `diskseek rescan`   | 让常驻立刻重新遍历比对                           | 想马上追平                     |
-| `diskseek shutdown` | 让常驻正常退出                                   | 收工，不用 Ctrl+C              |
-| `diskseek bench`    | 只读计时，报目录数、文件数、各阶段耗时           | 校准 5 秒指标                  |
-| `diskseek daemon`   | 只订阅变化、把变化攒进本地记录，不维护第二份索引 | Linux 特权服务 |
-
-**查东西只有一个动作：`search`。** 命令行和常驻通道用同一个名字、同一套结果结构。它默认连正在跑的 `serve` 拿准结果；服务没起来就明确报错，**不会偷偷给你一份旧清单**。`status` / `rescan` / `shutdown` 是常驻通道那三种请求的命令行入口，走的还是同一套响应结构。
-
-两个词先解释一下：
-
-- **索引快照**（`snapshot`）：把整份文件名清单写成的磁盘文件。程序关掉以后它还在，下次启动直接加载，不用重新数一遍磁盘。
-- **本地通道**（Unix 套接字 `Unix socket` / Windows 命名管道 `Named Pipe`）：同一台机器上两个程序之间传话的通道。常驻模式用它收请求，权限设成只有本人和系统账户能连，并且拒绝远程连接。
-
-Windows 上的 PowerShell 例子：
+| Need    | Version                                |
+| ------- | -------------------------------------- |
+| Rust    | edition 2024 (stable toolchain)        |
+| Windows | MSVC build tools for the CLI and UI    |
+| CMake   | Only for the UI's bundled dependencies |
 
 ```powershell
-.\diskseek.exe build --root D:\ --out D:\diskseek\index.snap
-.\diskseek.exe serve --root D:\ --snapshot D:\diskseek\index.snap
-.\diskseek.exe search --text 报告 --limit 20 --from-snapshot D:\diskseek\index.snap
+cargo build --release --locked
+cargo build --release --locked --manifest-path .\ui\Cargo.toml
+cargo test --release --locked
 ```
 
-参数分两类：**每次都不同的**留在动作上（`--text`、`--limit`），**长期不变的策略**全放进配置文件。命令行参数覆盖配置文件，响应里会写明哪几项被覆盖，不静默猜。
+Offline builds and dependency rules are described in
+[Build and contribution guide](docs/构建与贡献.md).
 
-| 动作参数           | 用在哪个动作      | 意思                                           |
-| ------------------ | ----------------- | ---------------------------------------------- |
-| `--config`         | 全部              | 用哪个配置文件；不写就用默认位置               |
-| `--root`           | `build`、`serve`  | 要索引的根目录，可以写多次                     |
-| `--out`            | `build`           | 快照写到哪，给基础路径就行                     |
-| `--snapshot`       | `serve`           | 启动时读哪个快照                               |
-| `--socket`         | `serve`、`search` | 用哪个本地通道；查的时候要和常驻那边给同一个值 |
-| `--exclude`        | `build`           | 跳过的模式，可以写多次                         |
-| `--text`           | `search`          | 要搜的关键词                                   |
-| `--limit`          | `search`          | 最多返回几条                                   |
-| `--cursor`         | `search`          | 从哪个路径之后继续翻页                         |
-| `--case-sensitive` | `search`          | 区分大小写                                     |
-| `--regex`          | `search`          | 按正则搜，见下面「匹配怎么算」                 |
-| `--from-snapshot`  | `search`          | 明确只查那个时刻的旧清单                       |
+## Measured performance
 
-参数要按数组形式一个一个传，不要拼成一整条字符串交给命令行解释，避免命令注入。查询走内存里的索引，不读磁盘。
+Windows release build, same machine, `C:` on an SSD. The default mode avoids
+disturbing foreground work; turning `low_priority` off runs at full speed.
 
-## 怎么设置
+| Scope              | Objects | Default | `low_priority = false` |
+| ------------------ | ------- | ------- | ---------------------- |
+| Home directory `~` | 1.711 M | 53.0 s  | 26.6 s                 |
+| Whole `C:/`        | 2.450 M | 89.9 s  | 33.4 s                 |
 
-配置文件用 TOML（给人写配置的格式：能写 `#` 注释、用 `[节]` 分组，`interval = 300` 一眼看懂）。不写这个文件也能跑，每项都有默认值。
+With `low_priority = true`, the average system disk queue length during a scan
+was 0.17, against 0.50 at normal priority and 0.00 when idle. These are
+first-scan numbers; catch-up after a restart is much shorter when the journal
+is intact.
 
-```toml
-[scope]
-roots = ["D:\\", "E:\\"]
-excludes = ["**/node_modules/**", "**/.git/**"]
-
-[paths]
-snapshot = "~/.diskseek/index/index.snap"
-socket = "~/.diskseek/diskseek.sock"
-service_record = "~/.diskseek/changes.log"
-state = "~/.diskseek/state"
-
-[freshness]
-reconcile_interval_secs = 300
-poll_interval_secs = 2
-low_priority = true
-quick_check_on_start = true
-
-[collection]
-index_extra_fields = false
-macos_file_events = false
-native_collector = true
-mft_first = true
-request_elevation = true
-
-[output]
-default_limit = 100
-case_sensitive = false
-progress = true
-max_batch = 1000
-```
-
-这五组覆盖任务书里所有该能调的点：索引范围、存放位置、保鲜节奏（全量对账间隔和采集轮询间隔都在这组）、采集行为、对外表现。以后加可调项只是配置文件多一行，命令和请求一个都不用改。
-
-配置文件在 `~/.diskseek/config.toml`，**第一次运行程序会自动建好目录和生成一份带注释的默认配置**，不写也能跑、每项都有默认值；想改就打开文件改，重启生效。路径里的 `~` 会展开成主目录。显式 `--config <路径>` 时只读那一份，不会去动默认的 `~/.diskseek/`。
-
-`low_priority = true` 让后台对账、采集和扫描线程都走 Windows 后台模式（CPU 与磁盘 IO 都降到最低），代价是扫得慢些、但基本不影响你正常用电脑；设成 `false` 就按普通优先级跑满，主目录约 26.6 秒、整盘约 33.4 秒。`quick_check_on_start = true` 启动时只重查根目录第一层，不算建完索引；`index_extra_fields = true` 让新快照额外保存 `parent_mtime`，查询时也可返回它；`progress = true` 让 `build` 和 `serve` 把进度条打到标准错误。
-
-`mft_first = true` 让首次建索引和全量对账优先顺序读磁盘那张总表；`request_elevation = true` 让程序启动时就申请最高权限。这两个默认都开，`status` 里的 `elevated` 和 `index_source` 会如实显示当前拿到的是哪一种。`mft_first = false` 可以手动切回遍历式做对比。
-
-保鲜是两条线并行：`reconcile_interval_secs` 控制多久做一次完整全盘遍历（正确性的最终来源），`poll_interval_secs` 控制采集器多久取一次事件。默认走各系统原生通知：Windows 递归监视目录变化、macOS 重放卷上历史、Linux 全挂载点监听；事件溢出或编号回绕会转「我漏了」并触发全量重扫，不猜。原生采集建不起来时降级到目录时间戳快检，`status` 的 `collector_mode` 和 `degraded_reason` 会如实写明。`native_collector = false` 可以手动切回快检做对比。
-
-排除模式只支持 `*` 和 `**`：`*` 匹配一层内的任意字符，`**` 匹配任意层数。首次建索引和后台重扫共用同一份规则、同一个解析器。
-
-本地通道只允许同一账号访问，启动追平目标是 5 秒，事件溢出必须重扫；这三项不提供配置开关，写进配置会报 `CONFIG_UNSUPPORTED`。配置错误会指出字段和行号。
-
-常驻通道另有两个请求：`config` 读当前生效的配置（排障不用猜），`reload` 重读文件、原子生效；读失败就报错并保留旧配置。不做逐字段热改，避免「间隔改了、排除规则没改」的半截状态。
-
-## 查出来长什么样
-
-结果写成一行 JSON（JSON：用花括号写键值对的一种文本格式）。命令行写到标准输出，常驻通道写回同一条通道。
-
-| 外层字段      | 意思                                                      |
-| ------------- | --------------------------------------------------------- |
-| `ok`          | 成功还是失败                                              |
-| `v`           | 协议版本，整数                                            |
-| `fresh`       | `true` 已和磁盘对完账；`false` 还在追平，或特意在查旧清单 |
-| `total`       | 匹配总数                                                  |
-| `items`       | 结果数组                                                  |
-| `id`          | 只在常驻通道里出现，请求带什么就回什么                    |
-| `snapshot_at` | 只在用了 `--from-snapshot` 时出现，写明那份快照是哪一刻的 |
-| `cursor`      | 还有下一页时给出，翻页用                                  |
-
-`items` 里每条结果固定七个字段：
-
-| 字段     | 意思                    |
-| -------- | ----------------------- |
-| `path`   | 完整路径                |
-| `name`   | 文件名                  |
-| `dir`    | 所在目录                |
-| `is_dir` | 是不是目录              |
-| `ext`    | 扩展名                  |
-| `size`   | 字节大小                |
-| `mtime`  | 修改时间，Unix 秒的整数 |
-
-例子：
-
-```json
-{
-  "ok": true,
-  "v": 1,
-  "fresh": false,
-  "total": 1,
-  "snapshot_at": 1730000000,
-  "items": [
-    {
-      "path": "D:\\data\\报告.docx",
-      "name": "报告.docx",
-      "dir": "D:\\data",
-      "is_dir": false,
-      "ext": "docx",
-      "size": 1234,
-      "mtime": 1730000000
-    }
-  ]
-}
-```
-
-匹配规则定死：默认按文件名做**字面子串包含**、不区分大小写，结果按路径排序；`--limit` 配 `--cursor` 翻页，不新增命令。
-
-`--regex` 已可用，支持 `.`、`*`、`+`、`?`、`^`、`$`、`[a-z]`、`[^...]` 和反斜杠转义；**不支持分组、选择和 `{n}` 重复次数**，遇到会明确报 `INVALID_ARGUMENT`，不静默当字面量处理。不区分大小写时，模式和文件名都先转小写再匹配。
-
-**打开文件或定位到文件夹由调用方自己做**：拿 `path` 或 `dir` 调系统就行，索引器不提供这个动作，也不会让管理员权限的服务去启动程序。其他属性一律按需按单个路径实时取，不保证每条结果都带。
-
-## 结果准不准
-
-`serve` 有快照时先加载并重放变更，再在后台做一次全量对账。扫描和写快照期间仍可查上一份完整索引；没有完整索引时，先回 `INDEX_BUILDING`，不会把根目录快检结果当成完整清单。
-
-Windows 递归监视目录，收到变更后重查受影响的目录。通知可能丢失，最终由全量对账补齐。macOS 和 Linux 的采集实现见接口说明；本轮只实测了 Windows。
-
-系统给的变化通知会合并、会丢、会溢出，所以通知只当提醒。一旦收到「我漏了」的信号，就显式报错或触发全量重扫，**不猜、不静默选个差不多的结果**。
-
-追平之前 `fresh` 是 `false`，调用方可以自己决定要不要提示使用者。`status` 响应外层另外带对账进度、轮询间隔、采集器当前是哪一种实现、配置路径、被覆盖的配置项、降级了哪些卷、快照格式版本，不碰结果七字段。
-
-**进度怎么看**：`reconcile_progress` 是百分比，**始终保留两位小数**（比如 `37.42`），从 `0.00` 走到 `100.00`。另外有 `progress_stage`（当前在干哪一步）、`progress_active`（是否正在跑）、`progress_elapsed_secs`（已用秒数）。
-
-**扫盘时终端里能直接看到进度条**：`build` 和 `serve` 都会把进度打到标准错误，长这样：
+## Project layout
 
 ```
-扫描进度 42.31% [██████████░░░░░░░░░░░░░░] 展开 C 卷的目录树  已用 18 秒
+src/
+  core/       JSON, regex, progress, errors, local socket
+  config/     configuration and data directory
+  scan/       scanning, change records, collectors, volume groups
+  index/      in-memory index, snapshot, on-disk index
+  platform/   Windows / macOS / Linux specific code
+  serve/      resident service and the disk-index preview
+  main.rs     CLI
+ui/           Windows desktop app
+docs/         build guide and interface notes
 ```
 
-在终端里是原地刷新一行，不会刷屏；重定向到文件时只在进度变化时追加一行。标准输出不受影响，仍只有那一条结果 JSON。`degraded_volumes` 只在真的有卷没能用上主文件表时才有内容，正常是空数组。
+## Documentation
 
-Windows 启动时，现有索引读完即可先查；`fresh: false` 和 `snapshot_at` 表示正在用旧快照。追平后下一次查询自动使用最新索引。脚本只接受已追平结果时，用 `--require-fresh`。要离线查固定时刻的旧清单，用 `--from-snapshot <快照路径>`，此时 `fresh` 恒为 `false`。
+- [Build and contribution guide](docs/构建与贡献.md) — setup, offline builds, benchmarks, acceptance
+- [Interface notes](docs/接口说明.md) — configuration, progress and daily commands
 
-## 出问题怎么办
+## License
 
-命令行和常驻通道用**同一套错误码**，写在 `error.code`：
-
-| 错误码                | 什么时候出现                                |
-| --------------------- | ------------------------------------------- |
-| `INVALID_ARGUMENT`    | 动作或参数写错                              |
-| `SERVICE_NOT_RUNNING` | 常驻服务没起来，`search` 不会退回去给旧答案 |
-| `SNAPSHOT_MISSING`    | 快照文件不存在                              |
-| `SNAPSHOT_CORRUPT`    | 校验和不匹配，或快照被外部改动              |
-| `INDEX_BUILDING`      | 第一份索引还没建好，这时来查不给半份清单    |
-| `INDEX_BUILD_FAILED`  | 第一份索引创建失败，去 `status` 看原因      |
-| `PERMISSION_DENIED`   | 权限不足                                    |
-| `NEED_FULL_RESCAN`    | 通知丢了，需要整盘重建，不猜                |
-| `CONFIG_INVALID`      | 配置写错，指出字段和行号                    |
-| `CONFIG_UNSUPPORTED`  | 试图改不许配的三项，或用了不支持的写法      |
-| `UNKNOWN_OP`          | 不认识的请求动作                            |
-| `FEATURE_NOT_READY`   | 预留给以后明确标注「尚未接上」的能力        |
-| `INTERNAL`            | 内部错误                                    |
-
-退出码只是粗分类：0 成功、1 其他、2 参数写错、3 快照缺失或损坏、4 权限不足、5 需要全量重建。**具体原因一律看错误码**，不看退出码猜。
-
-边界也定死：两个 `serve` 抢同一通道直接报错，不静默接管；`build` 中途被杀靠双份轮换兜底；一条连接可发多个请求靠 `id` 配对，连接断开时该连接上没回的请求一律报错丢弃；单次返回条数受 `max_batch` 限制。
-
-## 别人能不能看到
-
-**默认数据目录 `~/.diskseek/` 只有本人和系统账户能进**，继承权限已切断，其他账户连列目录都不行。里面的 `index/`、`state/`、`config.toml` 同样只给本人和系统账户。
-
-**本地通道同样只放行本人和系统账户**，并拒绝从网络上来的连接。别的账户来连会明确报 `PERMISSION_DENIED`（不是「服务没起来」）。
-
-**程序自己写的数据文件逐个上锁**：快照、变更流水、水位、变更流水游标，写完之后都设成只有本人和系统账户可访问。用 `--snapshot` / `--config` 把文件放到别的文件夹时，这一步保证文件本身仍然受保护；但**不会去改你指定的那个文件夹本身**，避免把你别的东西一起锁住。
-
-**设不上就拒绝启动**：任何一处权限设不上，程序直接报 `PERMISSION_DENIED` 并退出，不带着敞开的门继续跑。数据目录指向链接时同样拒绝。
-
-## 文件放在哪
-
-所有用户数据默认收在 `~/.diskseek/`（Windows 上是 `C:\Users\<用户名>\.diskseek\`）。**第一次运行程序会自动建好目录，并自动生成一份 `config.toml`**；已有的文件一律不覆盖，删掉配置下次会重新生成一份默认的。
-
-```
-~/.diskseek/
-├── config.toml          你手写的配置，程序只读不写
-├── index/               正本
-│   ├── index.snap.a     快照双份轮换之一
-│   ├── index.snap.b     快照双份轮换之二
-│   └── index.snap.tmp   写快照时的临时文件，跑完就没了
-├── state/               辅助（丢了可重建）
-│   └── fsevents.cursor  macOS 卷上历史的事件编号
-├── changes.log          变更流水，一行一条
-└── diskseek.sock        本地通道（Unix 是真文件，Windows 不落盘）
-```
-
-| 文件                | 谁写的 | 删了会怎样                             |
-| ------------------- | ------ | -------------------------------------- |
-| `config.toml`       | 你     | 下次启动重新生成一份默认的             |
-| `index/` 三份       | 程序   | 删一份没事；两份都删要重新 `build`     |
-| `changes.log`       | 程序   | 攒下的变化丢了，靠下次全量对账补       |
-| `state/` 三个小文件 | 程序   | 结果一样，只是启动时会多补一点、慢一点 |
-| `diskseek.sock`     | 程序   | 服务重启会重建                         |
-
-- 快照是本项目自己定义的格式，带文件头和校验和；写盘时先写 `.tmp`、刷盘、再一次性改名，双份轮流用。`--out` / `--snapshot` 可以改位置，水位和游标跟着 `[paths] state` 走，不跟着快照走。
-- 变更流水由 `service_record` 指定，超过 8 MB 自动轮转成一条「需要全量重建」。水位只有全量对账成功才推进。
-- Windows 从系统自带的持久变更流水按编号续读、macOS 重放卷上历史、Linux 由常驻服务攒变化。**全局只有一份主快照**，服务不另存完整索引，也不碰本地通道——通道归普通权限的 `serve` 自己，访问限制不受影响。
-- 显式写 `--config <路径>` 时，程序只读那份配置，**不会去创建或改写 `~/.diskseek/`**；路径里的 `~` 会展开成主目录。想让所有路径都落到别处，就在配置里把 `[paths]` 四项写全。
-
-## 基准怎么跑
-
-直接敲 `diskseek bench --root <目录>` 就行。它是只读的：输出目录数、文件数、全量遍历耗时、只走目录取时间戳的耗时，耗时单位是微秒，并明确列出排除项。不读文件内容，也不往被索引目录里写东西。连续运行两次不代表冷、热缓存；记录数字时应同时写明缓存条件。
-
-小样本下冷热差异可能不明显；任务书第 8.2 节要求的真实全盘基准，仍要在目标机上取数。
-
-## 更详细的看这里
-
-- `docs/接口说明.md`：按使用场景写的完整接口说明
-- `docs/构建与贡献.md`：怎么离线构建、怎么跑基准、改代码要守什么规矩
-
-## 许可证
-
-仓库同时放两份许可，**挑一份遵守就行，不是两份都要遵守**，写成 `MIT OR Apache-2.0`，那个 `OR` 就是「或者」。
-
-| 文件             | 中文名称             | 特点                                   |
-| ---------------- | -------------------- | -------------------------------------- |
-| `LICENSE-MIT`    | MIT 许可证           | 约二十行，几乎随便用，只要保留作者声明 |
-| `LICENSE-APACHE` | Apache 许可证 2.0 版 | 条款更完整，明确写了专利授权和商标限制 |
-
-两份文件保留英文原文：法律文件翻译之后不具约束力，中文解释放在上面这张表和本文件里。
+Dual licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

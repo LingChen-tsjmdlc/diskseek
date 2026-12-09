@@ -11,20 +11,26 @@ struct TokenElevation {
 }
 
 unsafe extern "system" {
+    /// 取得当前进程句柄。
     fn GetCurrentProcess() -> Handle;
     fn OpenProcessToken(h: Handle, access: u32, out: *mut Handle) -> i32;
+    /// 读取令牌提升信息。
     fn GetTokenInformation(h: Handle, class: u32, info: *mut c_void,
         len: u32, ret: *mut u32) -> i32;
+    /// 关闭句柄。
     fn CloseHandle(h: Handle) -> i32;
     fn GetModuleFileNameW(h: Handle, buf: *mut u16, len: u32) -> u32;
+    /// 以指定谓词启动进程。
     fn ShellExecuteW(hwnd: Handle, op: *const u16, file: *const u16,
         params: *const u16, dir: *const u16, show: i32) -> Handle;
 }
 
+/// 把字符串转成 UTF-16 并补结尾零。
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 判断当前进程是否已提权。
 pub fn is_elevated() -> bool {
     unsafe {
         let mut token: Handle = std::ptr::null_mut();
@@ -43,12 +49,14 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// 读取当前可执行文件路径。
 fn module_path() -> String {
     let mut buf = vec![0u16; 32768];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
+/// 构造重新启动用的命令行。
 fn command_line() -> String {
     let parts: Vec<String> = std::env::args().skip(1).collect();
     let mut out = Vec::new();
@@ -66,6 +74,7 @@ fn command_line() -> String {
 }
 
 // 尽量申请最高权限：成功时当前进程退出、由提权后的新进程接管；失败返回 false。
+/// 在需要时以更高权限重新启动自身。
 pub fn ensure(skip: bool) -> bool {
     if is_elevated() {
         return true;

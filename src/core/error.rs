@@ -7,10 +7,12 @@ pub struct AppError {
 }
 
 impl AppError {
+    /// 按错误码和说明构造应用错误。
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self { code, message: message.into() }
     }
 
+    /// 给出进程退出码，供 CLI 使用。
     pub fn exit_code(&self) -> i32 {
         match self.code {
             "INVALID_ARGUMENT" | "CONFIG_INVALID" | "CONFIG_UNSUPPORTED" => 2,
@@ -21,6 +23,7 @@ impl AppError {
         }
     }
 
+    /// 把错误序列化成单行 JSON 响应。
     pub fn to_json(&self) -> String {
         Json::O(vec![
             ("ok".into(), Json::B(false)),

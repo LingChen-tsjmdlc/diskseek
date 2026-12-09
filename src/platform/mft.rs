@@ -1,3 +1,5 @@
+mod stat;
+pub(crate) use stat::*;
 use crate::error::{AppError, Result};
 use crate::index::{Entry, Index};
 use crate::progress::{self, Progress};
@@ -7,52 +9,50 @@ use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
-type Handle = *mut c_void;
+pub(crate) type Handle = *mut c_void;
 
-const GENERIC_READ: u32 = 0x80000000;
-const FILE_SHARE_ALL: u32 = 0x00000007;
-const OPEN_EXISTING: u32 = 3;
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
-const ERROR_CANT_ACCESS_FILE: u32 = 1920;
-const FILE_READ_ATTRIBUTES: u32 = 0x00000080;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
-const FSCTL_QUERY_USN_JOURNAL: u32 = 0x000900f4;
-const FSCTL_ENUM_USN_DATA: u32 = 0x000900b3;
-const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x00090064;
-const FILETIME_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+pub(crate) const GENERIC_READ: u32 = 0x80000000;
+pub(crate) const FILE_SHARE_ALL: u32 = 0x00000007;
+pub(crate) const OPEN_EXISTING: u32 = 3;
+pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+pub(crate) const ERROR_CANT_ACCESS_FILE: u32 = 1920;
+pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x00000080;
+pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+pub(crate) const FSCTL_QUERY_USN_JOURNAL: u32 = 0x000900f4;
+pub(crate) const FSCTL_ENUM_USN_DATA: u32 = 0x000900b3;
+pub(crate) const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x00090064;
+pub(crate) const FILETIME_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
 
 unsafe extern "system" {
+    /// 打开卷或文件句柄。
     fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void,
         disp: u32, flags: u32, template: Handle) -> Handle;
+    /// 向卷句柄发送控制码。
     fn DeviceIoControl(h: Handle, code: u32, input: *mut c_void, in_len: u32,
         output: *mut c_void, out_len: u32, returned: *mut u32,
         overlapped: *mut c_void) -> i32;
+    /// 读取卷文件系统信息。
     fn GetVolumeInformationW(root: *const u16, vol_name: *mut u16, vol_len: u32,
         serial: *mut u32, max_component: *mut u32, flags: *mut u32,
         fs_name: *mut u16, fs_len: u32) -> i32;
+    /// 按句柄读取文件信息。
     fn GetFileInformationByHandle(h: Handle, info: *mut c_void) -> i32;
     fn GetFileAttributesExW(name: *const u16, level: i32, info: *mut c_void) -> i32;
+    /// 关闭句柄。
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
 }
 
-fn wide(s: &str) -> Vec<u16> {
+/// 把路径转成 UTF-16 并补结尾零。
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
 
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
-}
 
+/// 从根路径取出盘符。
 pub fn volume_of(root: &str) -> Option<String> {
     let p = root.strip_prefix("\\\\?\\").or_else(|| root.strip_prefix("//?/")).unwrap_or(root);
     let b = p.as_bytes();
@@ -60,7 +60,8 @@ pub fn volume_of(root: &str) -> Option<String> {
         && matches!(b[2], b'/' | b'\\')).then(|| (b[0].to_ascii_uppercase() as char).to_string())
 }
 
-fn normalize_root(root: &str) -> String {
+/// 把根目录规范成统一格式。
+pub(crate) fn normalize_root(root: &str) -> String {
     let root = root.strip_prefix("\\\\?\\").or_else(|| root.strip_prefix("//?/")).unwrap_or(root);
     let p = root.replace('\\', "/");
     if p.len() >= 2 && p.as_bytes()[1] == b':' {
@@ -72,7 +73,10 @@ fn normalize_root(root: &str) -> String {
     p.trim_end_matches('/').to_string()
 }
 
-fn open_volume(letter: &str) -> Result<Handle> {
+/// 以备份语义打开一个卷。
+/// # Errors
+/// 卷打不开或记录读取失败时返回错误。
+pub(crate) fn open_volume(letter: &str) -> Result<Handle> {
     let name = wide(&format!("\\\\.\\{}:", letter));
     let h = unsafe {
         CreateFileW(name.as_ptr(), GENERIC_READ, FILE_SHARE_ALL,
@@ -87,7 +91,8 @@ fn open_volume(letter: &str) -> Result<Handle> {
     Ok(h)
 }
 
-fn is_ntfs(letter: &str) -> bool {
+/// 判断卷是否为 NTFS。
+pub(crate) fn is_ntfs(letter: &str) -> bool {
     let root = wide(&format!("{}:\\", letter));
     let mut fs_name = vec![0u16; 64];
     let ok = unsafe {
@@ -100,7 +105,8 @@ fn is_ntfs(letter: &str) -> bool {
     String::from_utf16_lossy(&fs_name[..end]).eq_ignore_ascii_case("NTFS")
 }
 
-fn ioctl(h: Handle, code: u32, input: &mut [u8], out: &mut [u8], eof_is_end: bool)
+/// 发送控制码并处理返回长度。
+pub(crate) fn ioctl(h: Handle, code: u32, input: &mut [u8], out: &mut [u8], eof_is_end: bool)
     -> Result<usize>
 {
     let mut ret: u32 = 0;
@@ -123,14 +129,15 @@ fn ioctl(h: Handle, code: u32, input: &mut [u8], out: &mut [u8], eof_is_end: boo
 }
 
 #[derive(Clone)]
-struct MftNode {
+pub(crate) struct MftNode {
     parent: u64,
     name: String,
     is_dir: bool,
 }
 
 // 从卷数据里读主文件表有效长度和每条记录字节数，算出真实记录总数做进度分母。
-fn mft_record_count(h: Handle) -> u64 {
+/// 读取主文件表记录总数。
+pub(crate) fn mft_record_count(h: Handle) -> u64 {
     let mut buf = vec![0u8; 128];
     let n = match ioctl(h, FSCTL_GET_NTFS_VOLUME_DATA, &mut [], &mut buf, false) {
         Ok(n) => n,
@@ -143,7 +150,8 @@ fn mft_record_count(h: Handle) -> u64 {
 }
 
 // 顺序读一遍总表，只建「编号 → 节点」与「父编号 → 子编号」两张表，不逐条拼路径。
-fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
+/// 按批次顺序读取主文件表。
+pub(crate) fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
     -> Result<(HashMap<u64, MftNode>, HashMap<u64, Vec<u64>>)>
 {
     let mut map: HashMap<u64, MftNode> = HashMap::new();
@@ -156,7 +164,8 @@ fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64)
     Ok((map, children))
 }
 
-fn enumerate_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64,
+/// 枚举记录并回调编号、父编号、名字与类型。
+pub(crate) fn enumerate_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64,
                  mut emit: impl FnMut(u64,u64,String,bool) -> Result<()>) -> Result<()> {
     let mut journal = vec![0u8; 56];
     ioctl(h, FSCTL_QUERY_USN_JOURNAL, &mut [], &mut journal, false)?;
@@ -209,6 +218,9 @@ fn enumerate_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64,
     Ok(())
 }
 
+/// 流式枚举一个卷的主文件表记录。
+/// # Errors
+/// 卷打不开或记录读取失败时返回错误。
 pub(crate) fn stream_records(letter: &str, mut emit: impl FnMut(u64,u64,String,bool) -> Result<()>) -> Result<()> {
     if !is_ntfs(letter) { return Err(AppError::new("PERMISSION_DENIED", format!("{letter}: 不是 NTFS"))); }
     let h = open_volume(letter)?;
@@ -217,28 +229,9 @@ pub(crate) fn stream_records(letter: &str, mut emit: impl FnMut(u64,u64,String,b
     out
 }
 
-pub(crate) fn stream_stat(path: &str, is_dir: bool) -> Option<(u64,i64)> { stat_path(path, is_dir).ok() }
 
-/// On Windows ReadDir already carries NTFS metadata. Keep only one directory's
-/// lookups, with a byte cap; if it is too large, query individual entries.
-pub(crate) fn bounded_directory_attributes(parent: &str) -> HashMap<String,(bool,u64,i64)> {
-    let path = crate::reconcile::directory_path(parent);
-    let Ok(dir)=std::fs::read_dir(path) else { return HashMap::new(); };
-    let mut out=HashMap::new();
-    let mut bytes=0usize;
-    for item in dir.flatten() {
-        let Ok(name)=item.file_name().into_string() else { continue; };
-        bytes+=64+name.capacity();
-        if bytes>512*1024 { return HashMap::new(); }
-        let Ok(meta)=item.metadata() else { continue; };
-        if meta.file_attributes() & 0x400 != 0 { continue; }
-        out.insert(name,(meta.is_dir(),if meta.is_dir(){0}else{meta.file_size()},filetime_to_unix(meta.last_write_time())));
-    }
-    out
-}
-
-
-fn full_path(frn: u64, map: &HashMap<u64, MftNode>, letter: &str) -> Option<String> {
+/// 按父编号链还原完整路径。
+pub(crate) fn full_path(frn: u64, map: &HashMap<u64, MftNode>, letter: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = frn;
     let mut seen = std::collections::HashSet::new();
@@ -260,62 +253,15 @@ fn full_path(frn: u64, map: &HashMap<u64, MftNode>, letter: &str) -> Option<Stri
     Some(format!("{}:/{}", letter, parts.join("/")))
 }
 
-fn filetime_to_unix(ft: u64) -> i64 {
-    ((ft as i64) - FILETIME_EPOCH_DIFF) / 10_000_000
-}
-
-// 长路径长度按 Win32 使用的 UTF-16 单元计算。
-fn win_path(path: &str) -> String {
-    let p = path.replace('/', "\\");
-    if p.len() >= 248 && p.encode_utf16().take(248).count() == 248 && !p.starts_with("\\\\?\\") {
-        format!("\\\\?\\{}", p)
-    } else {
-        p
-    }
-}
-
-// 取路径的大小与修改时间；失败时返回系统错误码，供末尾按原因分组统计。
-// 遇到 1920（特殊重解析点，如应用别名、套接字文件）时，改成打开链接本身再取一次。
-fn stat_path(path: &str, is_dir: bool) -> std::result::Result<(u64, i64), u32> {
-    let wide_path = wide(&win_path(path));
-    let mut attrs = [0u32; 9];
-    let ok = unsafe { GetFileAttributesExW(wide_path.as_ptr(), 0, attrs.as_mut_ptr().cast()) };
-    if ok != 0 && attrs[0] & 0x400 == 0 {
-        let mtime = filetime_to_unix((attrs[6] as u64) << 32 | attrs[5] as u64);
-        let size = if is_dir { 0 } else { (attrs[7] as u64) << 32 | attrs[8] as u64 };
-        return Ok((size, mtime));
-    }
-    match stat_with_flags(&wide_path, is_dir, 0) {
-        Err(ERROR_CANT_ACCESS_FILE) => stat_with_flags(&wide_path, is_dir, FILE_FLAG_OPEN_REPARSE_POINT),
-        other => other,
-    }
-}
-
-fn stat_with_flags(wide_path: &[u16], is_dir: bool, extra: u32) -> std::result::Result<(u64, i64), u32> {
-    let flags = extra | if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
-    let h = unsafe {
-        CreateFileW(wide_path.as_ptr(), FILE_READ_ATTRIBUTES, FILE_SHARE_ALL,
-            std::ptr::null_mut(), OPEN_EXISTING, flags, std::ptr::null_mut())
-    };
-    if h as isize == -1 { return Err(unsafe { GetLastError() }); }
-    let mut info = [0u32; 13];
-    let ok = unsafe { GetFileInformationByHandle(h, info.as_mut_ptr().cast()) };
-    let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
-    unsafe { CloseHandle(h); }
-    if ok == 0 { return Err(err); }
-    let mtime = filetime_to_unix((info[6] as u64) << 32 | info[5] as u64);
-    let size = ((info[8] as u64) << 32) | info[9] as u64;
-    Ok((size, mtime))
-}
-
-// 子项达到这个数才批量读整个目录；小目录逐条取属性更快。可用环境变量覆盖，供对比测量。
-fn dir_threshold() -> usize {
+/// 给出目录并发展开的阈值。
+pub(crate) fn dir_threshold() -> usize {
     std::env::var("DISKSEEK_DIR_THRESHOLD").ok()
         .and_then(|v| v.parse().ok()).unwrap_or(4)
 }
 
 // 读目录时的线程数：跟着 CPU 核数走，封顶 16。实测这台 20 核机器 16 路最稳，再多反而抖。
-fn io_threads() -> usize {
+/// 给出可用 IO 线程数。
+pub(crate) fn io_threads() -> usize {
     std::env::var("DISKSEEK_IO_THREADS").ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism()
@@ -323,7 +269,7 @@ fn io_threads() -> usize {
 }
 
 // 一个待展开的目录；mtime 是本目录自身的修改时间，会写进子项的 parent_mtime。
-struct DirTask {
+pub(crate) struct DirTask {
     frn: u64,
     path: String,
     mtime: i64,
@@ -331,13 +277,14 @@ struct DirTask {
 
 // 一批目录处理完的产出；错误按系统错误码分组，保留最多 3 条样本。
 #[derive(Default)]
-struct DirOutput {
+pub(crate) struct DirOutput {
     entries: Vec<Entry>,
     subdirs: Vec<DirTask>,
     skip_reasons: HashMap<u32, (u64, Vec<String>)>,
 }
 
 impl DirOutput {
+    /// 把一批目录展开结果并入总表。
     fn merge(&mut self, other: DirOutput) {
         self.entries.extend(other.entries);
         self.subdirs.extend(other.subdirs);
@@ -352,7 +299,8 @@ impl DirOutput {
 }
 
 // 处理一批目录：只读，可安全并发；不修改传入的两张表。
-fn process_dirs(tasks: &[DirTask], map: &HashMap<u64, MftNode>,
+/// 分层并发读取目录内容。
+pub(crate) fn process_dirs(tasks: &[DirTask], map: &HashMap<u64, MftNode>,
                 children: &HashMap<u64, Vec<u64>>, excludes: &[String]) -> DirOutput
 {
     let mut out = DirOutput::default();
@@ -409,7 +357,8 @@ fn process_dirs(tasks: &[DirTask], map: &HashMap<u64, MftNode>,
 
 // 按层展开：每层里的目录并发去读，读完整层再拼下一层。
 // 返回全部条目；每层读完回调一次进度，回调参数是（已完成条目数, 估算剩余条目数）。
-fn expand_levels(
+/// 按层级展开目录直到队列清空。
+pub(crate) fn expand_levels(
     mut level: Vec<DirTask>,
     map: &HashMap<u64, MftNode>,
     children: &HashMap<u64, Vec<u64>>,
@@ -455,50 +404,11 @@ fn expand_levels(
     total
 }
 
-fn directory_metadata(parent: &str) -> HashMap<String, std::fs::Metadata> {    let path = if parent.ends_with(':') { format!("{parent}/") } else { parent.into() };
-    let Ok(items) = std::fs::read_dir(path) else { return HashMap::new(); };
-    items.flatten().filter_map(|item| {
-        let meta = item.metadata().ok()?;
-        if meta.file_attributes() & 0x400 != 0 { return None; }
-        Some((item.file_name().into_string().ok()?, meta))
-    }).collect()
-}
-
-// 常见错误码的白话说明；认不出的只显示数字。
-fn describe_error(code: u32) -> &'static str {
-    match code {
-        2 => "文件不存在（扫描期间被删或改名）",
-        3 => "路径不存在",
-        5 => "拒绝访问（权限不足）",
-        32 => "被其他程序独占打开",
-        123 => "文件名或路径格式不合法",
-        206 => "路径过长",
-        1920 => "无法访问（云盘占位文件或特殊链接）",
-        1921 => "无法解析名称（符号链接/挂载点）",
-        _ => "其他",
-    }
-}
 
 // 按名字反查根目录的编号；只对同名候选拼父链，不遍历整卷。
-fn find_root_frn(map: &HashMap<u64, MftNode>, letter: &str, root: &str) -> Option<u64> {
-    if root.len() == 2 && root.ends_with(':') {
-        return map.values().map(|node| node.parent).chain(map.keys().copied())
-            .find(|frn| frn & 0x0000_ffff_ffff_ffff == 5);
-    }
-    let last = root.rsplit('/').next().unwrap_or(root);
-    for (frn, node) in map {
-        if node.name.eq_ignore_ascii_case(last) {
-            if let Some(p) = full_path(*frn, map, letter) {
-                if p.eq_ignore_ascii_case(root) {
-                    return Some(*frn);
-                }
-            }
-        }
-    }
-    None
-}
 
 // 顺序读磁盘自己那张总表建索引，然后只展开目标根目录下的子树。
+/// 扫描各根目录并返回有序条目。
 pub fn scan(roots: &[String], excludes: &[String], progress: Option<&Progress>,
             base: u64, weight: u64, low_priority: bool) -> Result<Index>
 {
@@ -604,6 +514,7 @@ mod tests {
     use super::*;
 
     #[test]
+    /// 验证盘根与长路径处理。
     fn drive_root_and_utf16_long_paths() {
         let map = HashMap::from([(42, MftNode {
             parent: 0x0005_0000_0000_0005, name: "Users".into(), is_dir: true,
@@ -615,6 +526,7 @@ mod tests {
     }
 
     #[test]
+    /// 验证属性读取不改动元数据。
     fn attribute_lookup_handles_regular_files_without_changing_metadata() {
         let path = std::env::current_exe().unwrap();
         let path = path.to_str().unwrap();
@@ -623,6 +535,7 @@ mod tests {
 
     // 建一棵 10 个目录、每目录 2 个文件的真树，确认并发展开的结果和预期一致。
     #[test]
+    /// 验证分层展开不漏条目。
     fn layered_expand_collects_every_entry() {
         let base = std::env::temp_dir().join(format!("diskseek-expand-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);

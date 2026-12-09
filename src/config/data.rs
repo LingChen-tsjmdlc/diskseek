@@ -37,6 +37,7 @@ progress = true
 max_batch = 1000
 ";
 
+/// 返回当前用户主目录。
 fn home() -> Result<PathBuf> {
     for key in ["USERPROFILE", "HOME"] {
         if let Ok(v) = std::env::var(key) {
@@ -48,11 +49,17 @@ fn home() -> Result<PathBuf> {
     Err(AppError::new("PERMISSION_DENIED", "找不到用户主目录"))
 }
 
+/// 返回 diskseek 数据根目录。
+/// # Errors
+/// 目录或文件权限不足时返回错误。
 pub fn root() -> Result<PathBuf> {
     Ok(home()?.join(".diskseek"))
 }
 
 // ~ 指主目录本身，不是数据目录；默认值里已经写了 .diskseek 这一层。
+/// 把 ~/ 前缀展开成绝对路径。
+/// # Errors
+/// 目录或文件权限不足时返回错误。
 pub fn expand(s: &str) -> Result<String> {
     if s == "~" {
         return Ok(home()?.to_string_lossy().replace('\\', "/"));
@@ -63,14 +70,19 @@ pub fn expand(s: &str) -> Result<String> {
     Ok(s.to_string())
 }
 
+/// 返回默认配置文件路径。
+/// # Errors
+/// 目录或文件权限不足时返回错误。
 pub fn config_path() -> Result<String> {
     Ok(root()?.join("config.toml").to_string_lossy().replace('\\', "/"))
 }
 
+/// 构造限定本人与系统的安全描述符。
 fn permission(path: &Path, e: std::io::Error) -> AppError {
     AppError::new("PERMISSION_DENIED", format!("不能准备 {}：{}", path.display(), e))
 }
 
+/// 以受限权限创建目录。
 fn private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     return crate::platform::security::Security::owner_and_system(true)?.create_dir(path);
@@ -89,6 +101,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 以受限权限创建文件。
 fn private_file(path: &Path) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
@@ -109,6 +122,9 @@ fn private_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 确保数据目录与默认配置存在。
+/// # Errors
+/// 目录或文件权限不足时返回错误。
 pub fn ensure() -> Result<()> {
     use std::io::Write;
     let r = root()?;
@@ -135,11 +151,16 @@ pub fn ensure() -> Result<()> {
 
 /// 给自己写的数据文件上锁：拒绝链接，只让当前用户和系统账户访问。
 /// 用配置把文件放到别处时，靠这一步兜住父目录没有继承权限的情况。
+/// # Errors
+/// 目录或文件权限不足时返回错误。
 pub fn protect_file(path: &str) -> Result<()> {
     let p = Path::new(path);
     private_file(p).map_err(|e| permission(p, e))
 }
 
+/// 确保状态目录存在并受限。
+/// # Errors
+/// 目录或文件权限不足时返回错误。
 pub fn ensure_state_dir(dir: &str) -> Result<()> {
     let path = Path::new(dir);
     if path == root()?.join("state") {
@@ -154,6 +175,7 @@ mod tests {
     use crate::platform::security::{as_anonymous, describe};
 
     #[test]
+    /// 验证默认权限仅属主与系统可访问。
     fn windows_default_permissions_allow_owner_and_system_only() {
         let dir = std::env::temp_dir().join(format!("diskseek-acl-test-{}", std::process::id()));
         private_dir(&dir).unwrap();
@@ -176,6 +198,9 @@ mod tests {
 }
 
 // 命令行覆盖了快照位置时，把它的父目录建出来，避免写快照失败。
+/// 确保目标文件的父目录存在。
+/// # Errors
+/// 目录或文件权限不足时返回错误。
 pub fn ensure_parent(path: &str) -> Result<()> {
     if let Some(parent) = Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {

@@ -43,22 +43,30 @@ type Callback = extern "C" fn(
 unsafe extern "C" {
     static kCFRunLoopDefaultMode: CFStringRef;
     static kCFTypeArrayCallBacks: c_void;
+    /// 创建 CoreFoundation 字符串。
     fn CFStringCreateWithCString(alloc: CFAllocatorRef, s: *const c_char,
         encoding: u32) -> CFStringRef;
+    /// 创建路径数组。
     fn CFArrayCreate(alloc: CFAllocatorRef, values: *const CFStringRef,
         count: isize, callbacks: *const c_void) -> CFArrayRef;
+    /// 读取数组元素。
     fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: isize) -> *const c_void;
     fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize,
         encoding: u32) -> i32;
+    /// 取得当前运行循环。
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopRun();
+    /// 创建 FSEvents 流。
     fn FSEventStreamCreate(alloc: CFAllocatorRef, callback: Callback,
         context: *const FSEventStreamContext, paths: CFArrayRef, since_when: u64,
         latency: f64, flags: u32) -> FSEventStreamRef;
+    /// 把流挂到运行循环。
     fn FSEventStreamScheduleWithRunLoop(stream: FSEventStreamRef,
         run_loop: CFRunLoopRef, mode: CFStringRef);
+    /// 启动事件流。
     fn FSEventStreamStart(stream: FSEventStreamRef) -> i32;
     fn FSEventStreamGetLatestEventId(stream: FSEventStreamRef) -> u64;
+    /// 释放事件流。
     fn FSEventStreamRelease(stream: FSEventStreamRef);
 }
 
@@ -110,6 +118,7 @@ pub struct MacCollector {
 }
 
 impl NativeCollector for MacCollector {
+    /// 取出本轮事件。
     fn poll(&mut self) -> Result<Vec<FsEvent>> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() { out.push(ev); }
@@ -117,15 +126,20 @@ impl NativeCollector for MacCollector {
         Ok(out)
     }
 
+    /// 返回采集器名称。
     fn name(&self) -> &'static str {
         "macOS 文件系统事件（卷上持久历史）"
     }
 
+    /// 返回降级原因。
     fn degraded_reason(&self) -> Option<String> {
         self.reason.lock().ok().and_then(|g| g.clone())
     }
 }
 
+/// 创建采集器。
+/// # Errors
+/// FSEvents 流创建或调度失败时返回错误。
 pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
     let (tx, rx) = mpsc::channel();
     let reason = Arc::new(Mutex::new(None));
