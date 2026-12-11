@@ -234,9 +234,145 @@ mod reconcile_tests {
             snapshot_extra_fields: Arc::new(AtomicBool::new(false)),
             event_overflows: Default::default(), completed_reconciles: Default::default(),
             record_lock: Default::default(),
-            #[cfg(windows)]
             disk: None,
         }
+    }
+
+    #[cfg(windows)]
+    struct DiskTestHome(std::path::PathBuf);
+
+    #[cfg(windows)]
+    impl DiskTestHome {
+        /// 创建独立的磁盘索引测试目录和共享状态。
+        fn new(label: &str) -> (Self, Shared) {
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "diskseek-reclaim-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let home = Self(root);
+            let lock = std::fs::File::create(home.0.join("worker.lock")).unwrap();
+            let mut shared = test_shared("ready", true, Vec::new());
+            shared.disk = Some(Arc::new(DiskWorker::new(home.0.clone(), lock)));
+            (home, shared)
+        }
+
+        /// 建立包含一个文件的小索引并发布为当前代。
+        fn publish_fixture(&self, s: &Shared, key: &str) -> std::path::PathBuf {
+            let source = self.0.join("files");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("sample.txt"), b"sample").unwrap();
+            let roots = [source.to_string_lossy().into_owned()];
+            let disk = s.disk.as_ref().unwrap();
+            let dir = disk.allocate();
+            let index = index::disk::build_walk(&dir, &roots, &[]).unwrap();
+            let _write = disk.writes.lock().unwrap();
+            publish_disk(s, key, &index.file, &Config::default()).unwrap();
+            dir
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for DiskTestHome {
+        /// 移除测试独占创建的临时目录。
+        fn drop(&mut self) {
+            if self.0.canonicalize().is_ok_and(|path| path == self.0) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delta_limit_compacts_and_commits_the_rejected_batch_to_the_new_generation() {
+        let (home, s) = DiskTestHome::new("compact");
+        let old = home.publish_fixture(&s, "C").join("index.sqlite");
+        let checkpoint = index::snapshot::Checkpoint { watermark: 10, ..Default::default() };
+        let db = index::disk::Db::open(&old, true).unwrap();
+        db.exec("PRAGMA journal_mode=WAL;
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000)
+            INSERT INTO delta SELECT 'C:/synthetic-'||printf('%06d',i),NULL,'synthetic',0,0,0,0,0 FROM n;").unwrap();
+        index::disk::write_checkpoint(&db, &checkpoint).unwrap();
+        drop(db);
+
+        let root = platform::index_path(&home.0.join("files").to_string_lossy());
+        let added = format!("{root}/after.txt");
+        std::fs::write(&added, b"change").unwrap();
+        let cfg = Config { roots: vec![root], ..Config::default() };
+        let next = index::snapshot::Checkpoint { watermark: 11, ..Default::default() };
+        let disk = s.disk.as_ref().unwrap();
+        let query = disk.queries.lock().unwrap();
+        let new = apply_replay_batch(&s, &old, "C", &cfg, &[Change::RefreshEntry(added)], &next, 0, 10_000)
+            .unwrap().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(disk.active().unwrap()["C"], new);
+        assert_eq!(index::disk::checkpoint(&old).unwrap(), Some(checkpoint));
+        assert_eq!(index::disk::checkpoint(&new).unwrap(), Some(next));
+        let new_db = index::disk::Db::open(&new, false).unwrap();
+        assert_eq!(new_db.one_i("SELECT count(*) FROM delta WHERE name='after.txt'").unwrap(), 1);
+        assert_eq!(new_db.one_i("SELECT count(*) FROM delta").unwrap(), 1);
+        drop(new_db);
+        drop(query);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    /// 验证切换后正在查询的旧代仍可读，查询结束后才回收。
+    fn reclaim_waits_for_old_query_and_keeps_current_generations() {
+        let (home, s) = DiskTestHome::new("switch");
+        let old = home.publish_fixture(&s, "C");
+        let other = home.publish_fixture(&s, "D");
+        let disk = s.disk.as_ref().unwrap();
+        disk.generations.write().unwrap().remove("D");
+        let unknown = disk.allocate();
+        std::fs::create_dir(&unknown).unwrap();
+        std::fs::write(unknown.join("unrelated.txt"), b"keep").unwrap();
+        thread::scope(|scope| {
+            let query = disk.queries.lock().unwrap();
+            let old_files = disk.active().unwrap();
+            let current = home.publish_fixture(&s, "C");
+            let (finished, wait) = std::sync::mpsc::channel();
+            let shared = &s;
+            scope.spawn(move || {
+                reconcile_disk(shared, false).unwrap();
+                finished.send(()).unwrap();
+            });
+            assert_eq!(wait.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(index::disk::DiskIndex::open(&old_files["C"]).unwrap().visible_count().unwrap(), 1);
+            drop(query);
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!old.exists());
+            assert!(current.join("index.sqlite").is_file());
+            assert!(other.join("index.sqlite").is_file());
+            assert!(unknown.join("unrelated.txt").is_file());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    /// 验证扫描根不存在导致建库失败时回收候选，并保留当前索引。
+    fn failed_rebuild_reclaims_partial_generation() {
+        let (home, s) = DiskTestHome::new("failure");
+        let missing = home.0.join("missing");
+        let root = platform::usn::disk_path(&missing.to_string_lossy());
+        let key = platform::mft::volume_of(&root).unwrap();
+        let current = home.publish_fixture(&s, &key);
+        {
+            let mut cfg = s.cfg.write().unwrap();
+            cfg.roots = vec![root];
+            cfg.state_dir = home.0.join("state").to_string_lossy().into_owned();
+        }
+        reconcile_disk(&s, false).unwrap();
+        let disk = s.disk.as_ref().unwrap();
+        assert!(!is_fresh(&s));
+        assert_eq!(disk.active().unwrap()[&key], current.join("index.sqlite"));
+        assert_eq!(std::fs::read_to_string(home.0.join(format!("active-{key}"))).unwrap(), current.file_name().unwrap().to_str().unwrap());
+        let directories: Vec<_> = std::fs::read_dir(&home.0).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("generation-"))
+            .collect();
+        assert_eq!(directories, [current]);
     }
 
     #[test]

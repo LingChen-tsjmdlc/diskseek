@@ -4,7 +4,7 @@ use crate::event::FsEvent;
 use crate::platform::NativeCollector;
 use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -41,7 +41,7 @@ unsafe extern "C" {
 }
 
 /// 在指定根目录上启动监听线程。
-fn watch(fd: i32, tx: Sender<FsEvent>, reason: Arc<Mutex<Option<String>>>) {
+fn watch(fd: i32, tx: SyncSender<FsEvent>, reason: Arc<Mutex<Option<String>>>) {
     let mut buf = vec![0u8; 65536];
     loop {
         let n = unsafe {
@@ -57,7 +57,7 @@ fn watch(fd: i32, tx: Sender<FsEvent>, reason: Arc<Mutex<Option<String>>>) {
         let mut off = 0usize;
         while off + 24 <= n as usize {
             let meta = unsafe {
-                &*(buf[off..].as_ptr() as *const FanotifyEventMetadata)
+                (buf[off..].as_ptr() as *const FanotifyEventMetadata).read_unaligned()
             };
             let len = meta.event_len as usize;
             if len < 24 || off + len > n as usize { break; }
@@ -92,10 +92,7 @@ pub struct LinuxCollector {
 impl NativeCollector for LinuxCollector {
     /// 取出本轮事件。
     fn poll(&mut self) -> Result<Vec<FsEvent>> {
-        let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() { out.push(ev); }
-        if out.len() > 2000 { return Ok(vec![FsEvent::NeedFullRescan]); }
-        Ok(out)
+        Ok((0..2000).map_while(|_| self.rx.try_recv().ok()).collect())
     }
 
     /// 返回采集器名称。
@@ -138,7 +135,7 @@ pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
             "挂载点一个都没挂上，可能是权限不足或内核版本不够",
         ));
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(2000);
     let reason = Arc::new(Mutex::new(None));
     let r = Arc::clone(&reason);
     thread::spawn(move || watch(fd, tx, r));

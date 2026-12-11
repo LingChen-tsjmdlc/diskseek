@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::{
+use crate::ui::{
     appearance,
     client::{Client, Failure, Kind, Page, Row, Status},
     engine::{Connection, Engine},

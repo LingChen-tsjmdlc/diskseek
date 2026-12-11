@@ -1,4 +1,4 @@
-use crate::{
+use diskseek::{
     config,
     ipc::{self, Conn},
     json::{self, Json},
@@ -9,10 +9,18 @@ pub struct Status {
     pub state: String,
     pub count: u64,
     pub fresh: bool,
-    pub progress: Option<(String, f64)>,
+    pub progress: Option<TaskProgress>,
     pub reason: Option<String>,
     pub generation: u64,
     pub browse_and_kind_filter: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskProgress {
+    pub stage: String,
+    pub percent: Option<f64>,
+    pub processed: u64,
+    pub elapsed_secs: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,10 +86,10 @@ impl Client {
     /// 解析界面启动参数并读取配置。
     /// # Errors
     /// 服务返回错误码时转成界面失败。
-    pub fn from_args() -> Result<Self, Failure> {
+    pub fn from_args(args: &[String]) -> Result<Self, Failure> {
         let mut config_path = None;
         let mut socket = None;
-        let mut args = std::env::args().skip(1);
+        let mut args = args.iter().cloned();
         while let Some(arg) = args.next() {
             let destination = match arg.as_str() {
                 "--config" => &mut config_path,
@@ -102,17 +110,11 @@ impl Client {
         let cfg = config::load_readonly(config_path.as_deref())
             .map_err(|e| Failure::new(e.code, e.message))?;
         let attach_only = socket.is_some();
-        let default_socket = {
-            #[cfg(windows)]
-            { "diskseek-preview-ui".to_string() }
-            #[cfg(not(windows))]
-            { cfg.socket_path }
-        };
         let socket = match socket {
             Some(path) => {
-                crate::data::expand(&path).map_err(|e| Failure::new(e.code, e.message))?
+                diskseek::data::expand(&path).map_err(|e| Failure::new(e.code, e.message))?
             }
-            None => default_socket,
+            None => cfg.socket_path,
         };
         Ok(Self {
             socket,
@@ -147,7 +149,13 @@ impl Client {
                 .get("reconcile_progress")
                 .and_then(Json::as_f64)
                 .unwrap_or_default();
-            (stage.to_owned(), pct.clamp(0.0, 100.0))
+            let determinate = v.get("progress_determinate").and_then(Json::as_bool).unwrap_or(pct > 0.0);
+            TaskProgress {
+                stage: stage.to_owned(),
+                percent: determinate.then_some(pct.clamp(0.0, 100.0)),
+                processed: number(&v, "progress_processed").unwrap_or_default(),
+                elapsed_secs: number(&v, "progress_elapsed_secs").unwrap_or_default(),
+            }
         });
         Ok(Status {
             state: text(&v, "state")?,
@@ -367,7 +375,7 @@ mod tests {
     #[test]
     /// 验证经管道查询中文与游标。
     fn queries_windows_pipe_with_utf8_and_cursor() {
-        use crate::ipc::Listen as _;
+        use diskseek::ipc::Listen as _;
         use std::{
             thread,
             time::{Duration, Instant},

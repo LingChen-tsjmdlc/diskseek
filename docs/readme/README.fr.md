@@ -22,7 +22,7 @@ diskseek search --text readme
 
 ## Démarrage rapide
 
-Sous Windows, double-cliquez sur `diskseek-ui.exe`. Il réutilise un service
+Sous Windows, double-cliquez sur `diskseek.exe`. Il réutilise un service
 existant ou en lance un en arrière-plan. Vous pouvez saisir un mot-clé pendant
 la construction du premier index ; les résultats apparaissent à la fin. La
 fenêtre suit le thème clair/sombre de Windows sans redémarrage. Fermer la
@@ -36,26 +36,19 @@ diskseek serve
 diskseek search --text readme
 ```
 
-`build` écrit le premier index, `serve` le maintient à jour et répond, `search`
-se connecte au service. Sans service, `search` renvoie `SERVICE_NOT_RUNNING`
-plutôt que des données périmées silencieusement.
+`build` prépare l’index SQLite. `serve` le tient à jour et répond aux requêtes. `search` se connecte au service actif.
 
 ## Les sept actions
 
 | Action     | Rôle                                               |
 | ---------- | -------------------------------------------------- |
-| `build`    | Parcourt les racines et écrit un instantané        |
+| `build`    | Crée ou met à jour l’index SQLite |
 | `serve`    | Reste en veille, surveille les changements, répond |
 | `search`   | Exécute une recherche                              |
 | `status`   | État, progression, compte, mode de collecte        |
 | `rescan`   | Demande une réconciliation                         |
 | `shutdown` | Arrête le service résident                         |
 | `bench`    | Chronomètre des recherches répétées                |
-
-Deux commandes **expérimentales** supplémentaires, Windows uniquement :
-`index-lab` crée ou inspecte un index SQLite sur disque, et
-`serve-disk-preview` lance un service séparé qui l'utilise. Elles ont leur
-propre socket et répertoire de données et ne remplacent pas le service par défaut.
 
 ## Configuration
 
@@ -75,7 +68,7 @@ reconcile_interval_secs = 300
 | ------------------------- | ------------------------------------- | ------------------------------------------------- |
 | `roots`                   | vide (Windows : disques fixes locaux) | Dossiers à indexer                                |
 | `excludes`                | `**/.git/**`, `**/node_modules/**`    | Motifs ignorés                                    |
-| `snapshot_path`           | `~/.diskseek/index/index.snap`        | Instantané avec emplacement A/B                   |
+| `paths.disk_index` | `~/.diskseek/disk-index` | Répertoire de l’index SQLite actif |
 | `socket_path`             | `~/.diskseek/diskseek.sock`           | Canal local entre UI, CLI et service              |
 | `service_record_path`     | `~/.diskseek/changes.log`             | Journal des changements hors instantané           |
 | `state_dir`               | `~/.diskseek/state`                   | État de travail                                   |
@@ -105,9 +98,7 @@ instantané que l'index. macOS utilise les événements du système de fichiers,
 Linux surveille les points de montage. `status` indique le mode réel via
 `collector_mode` et `degraded_reason`.
 
-Sous Windows, l'exécutable demande `highestAvailable`. Avec les droits
-suffisants il lit la table maîtresse ; un utilisateur standard retombe sur le
-parcours de dossiers. `elevated` dans `status` indique l'état réel des droits.
+Avec les droits suffisants, Windows peut lire la table maîtresse et le journal USN. Un utilisateur standard peut indexer en parcourant les dossiers. `status.elevated` affiche les droits du service.
 
 ## État et erreurs
 
@@ -134,11 +125,10 @@ le défilement et la sélection survivent aux mises à jour de l'index.
 Depuis les sources :
 
 ```powershell
-cargo run --manifest-path .\ui\Cargo.toml --locked
+cargo run --locked
 ```
 
-L'UI est une crate séparée (`ui/`) liée à la même bibliothèque `diskseek` que la
-CLI. Elle dépend de `gpui-kit` 0.12.0.
+Sous Windows, `diskseek.exe` fournit la fenêtre et la ligne de commande, avec un service et un index SQLite communs.
 
 ## Compiler depuis les sources
 
@@ -150,7 +140,6 @@ CLI. Elle dépend de `gpui-kit` 0.12.0.
 
 ```powershell
 cargo build --release --locked
-cargo build --release --locked --manifest-path .\ui\Cargo.toml
 cargo test --release --locked
 ```
 
@@ -184,7 +173,7 @@ src/
   platform/   code spécifique Windows / macOS / Linux
   serve/      service résident et aperçu de l'index disque
   main.rs     CLI
-ui/           application de bureau Windows
+  ui/           application de bureau Windows
 docs/         guide de build et notes d'interface
 ```
 

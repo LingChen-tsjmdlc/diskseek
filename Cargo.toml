@@ -1,6 +1,12 @@
 [package]
 name = "diskseek"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+libsqlite3-sys = { version = "=0.40.0", features = ["bundled"] }
+memchr = "2.8"
+
+[target.'cfg(windows)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

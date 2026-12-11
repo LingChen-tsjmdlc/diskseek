@@ -62,30 +62,50 @@ fn entry_from(path: &Path, parent_mtime: i64) -> Option<Entry> {
     entry_with_metadata(path, parent_mtime, &fs::metadata(path).ok()?)
 }
 
-#[cfg(windows)]
+pub(crate) enum EntryRefresh {
+    Found(Entry),
+    Missing,
+    #[cfg(windows)]
+    Inaccessible,
+}
+
 /// 重新核对单个路径并返回最新条目。
 /// # Errors
 /// 目录不可读或条目元数据无效时返回错误。
-pub(crate) fn refresh_entry(path: &str, extra: bool) -> Result<Option<Entry>> {
-    if path.rsplit('/').next().is_some_and(|name| name.starts_with('$')) { return Ok(None); }
+pub(crate) fn refresh_entry(path: &str, extra: bool) -> Result<EntryRefresh> {
+    #[cfg(windows)]
+    if path.rsplit('/').next().is_some_and(|name| name.starts_with('$')) { return Ok(EntryRefresh::Missing); }
     let path = directory_path(path);
     let cached = fs::symlink_metadata(&path);
     let meta = match cached {
         Ok(meta) if metadata_is_link(&meta) => fs::metadata(&path).unwrap_or(meta),
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error()==Some(267) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error()==Some(267) => return Ok(EntryRefresh::Missing),
+        #[cfg(windows)]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => {
+            // The parent directory's listing can contain metadata even if opening the child is denied.
+            let meta = path.parent().zip(path.file_name()).and_then(|(parent, name)| {
+                fs::read_dir(parent).ok()?.flatten()
+                    .find(|item| item.file_name() == name)?.metadata().ok()
+            });
+            let Some(meta) = meta.filter(|meta| !metadata_is_link(meta)) else {
+                return Ok(EntryRefresh::Inaccessible);
+            };
+            meta
+        }
         Err(e) => return Err(AppError::new("DISK_INDEX",format!("{}：{e}",path.display()))),
     };
     let parent_mtime = if extra { path.parent().and_then(|p| fs::metadata(p).ok()).and_then(|m|m.modified().ok()).map_or(0,unix_secs) } else { 0 };
-    Ok(entry_with_metadata(&path,parent_mtime,&meta).map(|mut entry| { if entry.is_dir {entry.size=0;} entry }))
+    let Some(mut entry) = entry_with_metadata(&path, parent_mtime, &meta) else {
+        return Ok(EntryRefresh::Missing);
+    };
+    if entry.is_dir { entry.size = 0; }
+    Ok(EntryRefresh::Found(entry))
 }
 
 /// 把路径与元数据组装成条目。
 fn entry_with_metadata(path: &Path, parent_mtime: i64, meta: &fs::Metadata) -> Option<Entry> {
-    #[cfg(windows)]
-    let path_str = crate::platform::usn::disk_path(&path.to_string_lossy());
-    #[cfg(not(windows))]
-    let path_str = path.to_string_lossy().replace('\\', "/");
+    let path_str = crate::platform::index_path(&path.to_string_lossy());
     let is_dir = meta.is_dir();
     let name = path.file_name()?.to_string_lossy().to_string();
     let mtime = unix_secs(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
@@ -121,7 +141,8 @@ pub fn full_scan(roots: &[String], excludes: &[String], mft_first: bool,
 
 /// 全量扫描指定范围的根目录。
 pub fn full_scan_range(roots: &[String], excludes: &[String], mft_first: bool,
-                       progress: Option<&crate::progress::Progress>, low_priority: bool,
+                       progress: Option<&crate::progress::Progress>,
+                       #[cfg_attr(not(windows), allow(unused_variables))] low_priority: bool,
                        start: u64, weight: u64) -> Result<ScanOutcome> {
     #[cfg(windows)]
     if mft_first && !roots.is_empty() {
@@ -230,12 +251,10 @@ fn walk_range(roots: &[String], excludes: &[String],
     Ok(index)
 }
 
-/// Streaming fallback used by the isolated disk experiment. Keep one directory
-/// iterator per depth rather than retaining the whole pending directory list.
-#[cfg(windows)]
+/// 流式遍历根目录，按目录深度保留迭代器。
 /// # Errors
 /// 目录不可读或条目元数据无效时返回错误。
-pub(crate) fn walk_stream(roots: &[String], excludes: &[String], mut put: impl FnMut(Entry) -> Result<()>) -> Result<()> {
+pub fn walk_stream(roots: &[String], excludes: &[String], mut put: impl FnMut(Entry) -> Result<()>) -> Result<()> {
     /// 打开一个目录用于遍历。
     fn open(dir: &Path) -> Result<(fs::ReadDir, i64)> {
         let meta = fs::symlink_metadata(dir).map_err(|e| AppError::new("PERMISSION_DENIED", format!("{}：{e}",dir.display())))?;
@@ -244,15 +263,17 @@ pub(crate) fn walk_stream(roots: &[String], excludes: &[String], mut put: impl F
             .map_err(|e| AppError::new("PERMISSION_DENIED", format!("{}：{e}",dir.display())))
     }
     for root in roots {
-        let normalized=crate::platform::usn::disk_path(root);
+        let normalized=crate::platform::index_path(root);
         if excluded_path(&normalized,excludes) {continue;}
         let mut stack = vec![open(&directory_path(root))?];
         while let Some((rd, parent_mtime)) = stack.last_mut() {
             let Some(item) = rd.next() else { stack.pop(); continue; };
             let Ok(item) = item else { continue; };
             let path = item.path();
-            let normalized = crate::platform::usn::disk_path(&path.to_string_lossy());
-            if normalized.rsplit('/').next().is_some_and(|name| name.starts_with('$')) || excludes.iter().any(|p|glob_match(p,&normalized)) {continue;}
+            let normalized = crate::platform::index_path(&path.to_string_lossy());
+            #[cfg(windows)]
+            if normalized.rsplit('/').next().is_some_and(|name| name.starts_with('$')) { continue; }
+            if excludes.iter().any(|p|glob_match(p,&normalized)) {continue;}
             let Ok(mut meta)=item.metadata() else {continue;};
             let link=metadata_is_link(&meta);
             if link {meta=fs::metadata(&path).unwrap_or(meta);}
@@ -276,7 +297,7 @@ pub fn is_directory_link(path: &Path) -> bool {
 }
 
 /// 判断元数据是否为链接。
-fn metadata_is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn metadata_is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

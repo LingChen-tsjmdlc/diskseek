@@ -22,7 +22,7 @@ diskseek search --text readme
 
 ## Schnellstart
 
-Unter Windows `diskseek-ui.exe` doppelt anklicken. Ein laufender Dienst wird
+Unter Windows `diskseek.exe` doppelt anklicken. Ein laufender Dienst wird
 wiederverwendet, sonst im Hintergrund gestartet. Schon während des ersten
 Indexaufbaus kann man tippen; Ergebnisse erscheinen danach. Das Fenster folgt
 dem hellen/dunklen Windows-Design ohne Neustart. Das Schließen beendet den
@@ -36,26 +36,19 @@ diskseek serve
 diskseek search --text readme
 ```
 
-`build` schreibt den ersten Index, `serve` hält ihn aktuell und antwortet,
-`search` verbindet sich mit dem Dienst. Ohne Dienst meldet `search`
-`SERVICE_NOT_RUNNING`, statt still veraltete Daten zu liefern.
+`build` erstellt oder aktualisiert den SQLite-Index. `serve` hält ihn aktuell und beantwortet Anfragen. `search` verbindet sich mit dem laufenden Dienst.
 
 ## Die sieben Aktionen
 
 | Aktion     | Aufgabe                                       |
 | ---------- | --------------------------------------------- |
-| `build`    | Wurzeln durchlaufen, Snapshot schreiben       |
+| `build`    | SQLite-Index erstellen oder aktualisieren |
 | `serve`    | Dauerhaft Änderungen überwachen und antworten |
 | `search`   | Eine Suche ausführen                          |
 | `status`   | Zustand, Fortschritt, Anzahl, Kollektor       |
 | `rescan`   | Abgleich anfordern                            |
 | `shutdown` | Dienst beenden                                |
 | `bench`    | Wiederholte Suchen messen                     |
-
-Zwei weitere **experimentelle** Befehle, nur Windows: `index-lab` erzeugt oder
-untersucht einen SQLite-Index auf der Platte, `serve-disk-preview` startet einen
-getrennten Dienst dafür. Beide nutzen eigenen Socket und eigenes
-Datenverzeichnis und ersetzen nicht den Standarddienst.
 
 ## Konfiguration
 
@@ -74,7 +67,7 @@ reconcile_interval_secs = 300
 | ------------------------- | ---------------------------------- | -------------------------------------------------- |
 | `roots`                   | leer (Windows: lokale Festplatten) | Zu indexierende Verzeichnisse                      |
 | `excludes`                | `**/.git/**`, `**/node_modules/**` | Ausgeschlossene Muster                             |
-| `snapshot_path`           | `~/.diskseek/index/index.snap`     | Snapshot mit A/B-Slot                              |
+| `paths.disk_index` | `~/.diskseek/disk-index` | Aktives SQLite-Indexverzeichnis |
 | `socket_path`             | `~/.diskseek/diskseek.sock`        | Lokaler Kanal zwischen UI, CLI und Dienst          |
 | `service_record_path`     | `~/.diskseek/changes.log`          | Änderungsprotokoll außerhalb des Snapshots         |
 | `state_dir`               | `~/.diskseek/state`                | Arbeitszustand                                     |
@@ -99,13 +92,11 @@ Verzeichnisdurchlauf zurück.
 Danach hat jedes NTFS-Volume sein eigenes **Änderungsjournal**. Ist es intakt,
 werden nur Änderungen nachgespielt; bei Abriss, Plattentausch oder unauflösbaren
 Änderungen werden nur die Wurzeln dieses Volumes neu gescannt. Die
-Journalposition liegt im selben Snapshot wie der Index. macOS nutzt
+Journalposition wird im SQLite-Index gespeichert. macOS nutzt
 Dateisystem-Ereignisse, Linux überwacht Mountpunkte. `status` nennt den
 tatsächlichen Modus über `collector_mode` und `degraded_reason`.
 
-Unter Windows fordert die EXE `highestAvailable` an. Mit Rechten wird die
-Master File Table gelesen, sonst der Verzeichnisdurchlauf.
-`elevated` in `status` zeigt den tatsächlichen Rechtestatus.
+Mit ausreichenden Rechten kann Windows die Master File Table und das USN-Journal lesen. Standardbenutzer können Verzeichnisse durchlaufen. `status.elevated` zeigt die tatsächlichen Rechte.
 
 ## Status und Fehler
 
@@ -132,11 +123,10 @@ Scrollposition und Auswahl bei Index-Updates erhalten.
 Aus den Quellen starten:
 
 ```powershell
-cargo run --manifest-path .\ui\Cargo.toml --locked
+cargo run --locked
 ```
 
-Die UI ist eine eigene Crate (`ui/`), die dieselbe `diskseek`-Bibliothek wie die
-CLI nutzt. Sie hängt an `gpui-kit` 0.12.0.
+Unter Windows laufen Fenster und Kommandozeile in `diskseek.exe` und teilen sich einen Dienst und einen SQLite-Index.
 
 ## Aus Quellen bauen
 
@@ -148,7 +138,6 @@ CLI nutzt. Sie hängt an `gpui-kit` 0.12.0.
 
 ```powershell
 cargo build --release --locked
-cargo build --release --locked --manifest-path .\ui\Cargo.toml
 cargo test --release --locked
 ```
 
@@ -179,7 +168,7 @@ src/
   platform/   Windows-/macOS-/Linux-spezifischer Code
   serve/      Dienst und Plattenindex-Vorschau
   main.rs     CLI
-ui/           Windows-Desktop-App
+  ui/           Windows-Desktop-App
 docs/         Build-Anleitung und Schnittstellennotizen
 ```
 

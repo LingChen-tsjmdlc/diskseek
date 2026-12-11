@@ -52,6 +52,7 @@ pub(crate) fn config_json(cfg: &Config) -> Json {
         ("roots".into(), Json::A(cfg.roots.iter().map(|x| Json::S(x.clone())).collect())),
         ("excludes".into(), Json::A(cfg.excludes.iter().map(|x| Json::S(x.clone())).collect())),
         ("snapshot".into(), Json::S(cfg.snapshot_path.clone())),
+        ("disk_index".into(), Json::S(cfg.disk_index_path.clone())),
         ("socket".into(), Json::S(cfg.socket_path.clone())),
         ("service_record".into(), Json::S(cfg.service_record_path.clone())),
         ("state".into(), Json::S(cfg.state_dir.clone())),
@@ -120,20 +121,26 @@ pub(crate) fn search_reply(req: &Json, id: Option<i64>, s: &Shared) -> String {
         Some(Json::B(value)) => *value,
         Some(_) => return err_reply(id, "INVALID_ARGUMENT", "require_fresh 必须是布尔值"),
     };
-    #[cfg(windows)]
     if let Some(disk) = &s.disk {
         let fresh = is_fresh(s);
         if require_fresh && !fresh { return err_reply(id,"INDEX_NOT_FRESH","索引尚未追平，请稍后重试"); }
+        let timing = index::disk::search_timing_enabled();
+        let start = timing.then(std::time::Instant::now);
+        let mut locked = None;
         let page = (|| {
             // At most one search cache per worker. Do not hold generation or write locks during scans.
+            #[cfg(windows)]
+            let _activity = disk.start_query();
             let _query = disk.queries.lock().map_err(|_| AppError::new("DISK_INDEX","读取锁不可用"))?;
+            locked = timing.then(std::time::Instant::now);
             let files = disk.active()?;
             if files.is_empty() { return Err(AppError::new("INDEX_BUILDING","索引还在建，稍后再查")); }
             let q=index::disk::Query { text: if browse { "" } else { text }, limit:limit.min(max_batch), cursor, case_sensitive, regex:regex_mode, folder:kind };
             index::disk::search_shards(files.values().map(|p|p.as_path()),&q)
                 .map(|(page,at,extra)| (page,at,extra && extra_fields))
         })();
-        return match page {
+        let finished = timing.then(std::time::Instant::now);
+        let reply = match page {
             Ok((page,at,extra_fields)) => {
                 let fresh = fresh && is_fresh(s);
                 if require_fresh && !fresh { return err_reply(id,"INDEX_NOT_FRESH","索引尚未追平，请稍后重试"); }
@@ -145,6 +152,11 @@ pub(crate) fn search_reply(req: &Json, id: Option<i64>, s: &Shared) -> String {
             }
             Err(e) => err_reply(id,e.code,&e.message),
         };
+        if let (Some(start), Some(locked), Some(finished)) = (start, locked, finished) {
+            eprintln!("disk_query_timing id={} queue_us={} run_us={} encode_us={}", id.unwrap_or(0),
+                (locked - start).as_micros(), (finished - locked).as_micros(), finished.elapsed().as_micros());
+        }
+        return reply;
     }
     let (total, items, next, fresh, snapshot_at) = match s.index.read() {
         Ok(idx) => {
@@ -210,16 +222,18 @@ pub(crate) fn status_reply(id: Option<i64>, s: &Shared) -> String {
             ),
             _ => return err_reply(id, "INTERNAL", "状态读不了"),
         };
-    #[cfg(windows)]
     let file_count = s.disk.as_ref().map_or(file_count, |d| d.total.load(Ordering::Relaxed));
     ok_reply(id, vec![
         ("state", Json::S(state)),
         ("file_count", Json::U(if s.first_index_ready.load(Ordering::Acquire) { file_count } else { 0 })),
+        ("disk_index", s.disk.as_ref().map_or(Json::Null, |disk| Json::S(disk.home.to_string_lossy().into_owned()))),
         ("fresh", Json::B(is_fresh(s))),
         ("last_reconcile_at", Json::I(s.last_reconcile.load(Ordering::Relaxed))),
         ("reconcile_progress", Json::F(s.progress.percent())),
         ("progress_stage", Json::S(s.progress.stage())),
         ("progress_active", Json::B(s.progress.active())),
+        ("progress_determinate", Json::B(s.progress.determinate())),
+        ("progress_processed", Json::U(s.progress.processed())),
         ("progress_elapsed_secs", Json::U(s.progress.elapsed_secs())),
         ("poll_interval_secs", Json::U(poll_interval)),
         ("elevated", Json::B(elevated)),
@@ -252,9 +266,20 @@ pub(crate) fn reload_reply(id: Option<i64>, s: &Shared) -> String {
         Err(_) => return err_reply(id, "INTERNAL", "配置读不了"),
     };
     match config::load(Some(&path)) {
-        Ok(new) => {
+        Ok(mut new) => {
             match s.cfg.write() {
-                Ok(mut g) => *g = new,
+                Ok(mut g) => {
+                    if let Some(disk) = &s.disk {
+                        // 寿命与服务相同的管道、索引目录由启动时的独占锁保护。
+                        new.socket_path = g.socket_path.clone();
+                        new.disk_index_path = disk.home.to_string_lossy().into_owned();
+                        #[cfg(windows)]
+                        if new.roots.is_empty() {
+                            new.roots = super::disk::default_roots();
+                        }
+                    }
+                    *g = new;
+                }
                 Err(_) => return err_reply(id, "INTERNAL", "配置写不了"),
             }
             ok_reply(id, vec![("reloaded", Json::B(true))])
@@ -318,8 +343,7 @@ pub(crate) fn handle_conn(mut conn: Box<dyn Conn>, s: Shared) {
     }
 }
 
-#[cfg(windows)]
-/// 在测试内向服务发送一次请求。
+/// 向本地索引服务发送一次请求。
 /// # Errors
 /// 请求字段非法时返回 `INVALID_ARGUMENT`。
 pub(crate) fn round_trip(cfg: &Config, fields: Vec<(String, Json)>) -> Result<String> {

@@ -5,7 +5,7 @@ use crate::platform::NativeCollector;
 use std::ffi::{c_char, c_void};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -18,9 +18,11 @@ type CFAllocatorRef = *const c_void;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
 const K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: u64 = u64::MAX;
 const FLAG_FILE_EVENTS: u32 = 0x00000010;
+const FLAG_USE_CF_TYPES: u32 = 0x00000001;
 const FLAG_NO_DEFER: u32 = 0x00000002;
 const FLAG_MUST_SCAN_SUBDIRS: u32 = 0x00000001;
 const FLAG_IDS_WRAPPED: u32 = 0x00000008;
+const FLAG_ITEM_IS_FILE: u32 = 0x00010000;
 
 #[repr(C)]
 struct FSEventStreamContext {
@@ -71,7 +73,7 @@ unsafe extern "C" {
 }
 
 struct Ctx {
-    tx: Sender<FsEvent>,
+    tx: SyncSender<FsEvent>,
     reason: Arc<Mutex<Option<String>>>,
     cursor: String,
 }
@@ -106,6 +108,8 @@ extern "C" fn on_event(
         }
         if flags[i] & (FLAG_MUST_SCAN_SUBDIRS | FLAG_IDS_WRAPPED) != 0 {
             let _ = ctx.tx.send(FsEvent::NeedFullRescan);
+        } else if flags[i] & FLAG_ITEM_IS_FILE != 0 {
+            let _ = ctx.tx.send(FsEvent::Modified(PathBuf::from(path)));
         } else {
             let _ = ctx.tx.send(FsEvent::Dirty(PathBuf::from(path)));
         }
@@ -120,10 +124,7 @@ pub struct MacCollector {
 impl NativeCollector for MacCollector {
     /// 取出本轮事件。
     fn poll(&mut self) -> Result<Vec<FsEvent>> {
-        let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() { out.push(ev); }
-        if out.len() > 2000 { return Ok(vec![FsEvent::NeedFullRescan]); }
-        Ok(out)
+        Ok((0..2000).map_while(|_| self.rx.try_recv().ok()).collect())
     }
 
     /// 返回采集器名称。
@@ -141,9 +142,10 @@ impl NativeCollector for MacCollector {
 /// # Errors
 /// FSEvents 流创建或调度失败时返回错误。
 pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(2000);
     let reason = Arc::new(Mutex::new(None));
-    let cursor = format!("{}/fsevents.cursor", cfg.state_dir.trim_end_matches('/'));
+    let state_dir = cfg.state_dir.clone();
+    let cursor = format!("{}/fsevents.cursor", state_dir.trim_end_matches('/'));
     let since = fs::read_to_string(&cursor)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -173,13 +175,13 @@ pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
             release: std::ptr::null(),
             copy_description: std::ptr::null(),
         };
-        let flags = FLAG_NO_DEFER | (if file_events { FLAG_FILE_EVENTS } else { 0 });
+        let flags = FLAG_NO_DEFER | FLAG_USE_CF_TYPES | (if file_events { FLAG_FILE_EVENTS } else { 0 });
         let stream = unsafe {
             FSEventStreamCreate(std::ptr::null(), on_event, &context, paths,
                 since, 0.3, flags)
         };
         if stream.is_null() {
-            if let Ok(mut g) = reason.lock() {
+            if let Ok(mut g) = ctx.reason.lock() {
                 *g = Some("建不了文件系统事件流".into());
             }
             let _ = ctx.tx.send(FsEvent::NeedFullRescan);
@@ -189,13 +191,15 @@ pub fn create(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
             FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetCurrent(),
                 kCFRunLoopDefaultMode);
             if FSEventStreamStart(stream) == 0 {
-                if let Ok(mut g) = reason.lock() {
+                if let Ok(mut g) = ctx.reason.lock() {
                     *g = Some("文件系统事件流启动失败".into());
                 }
                 let _ = ctx.tx.send(FsEvent::NeedFullRescan);
             } else {
-                let _ = fs::write(&cursor,
-                    FSEventStreamGetLatestEventId(stream).to_string());
+                if crate::data::ensure_state_dir(&state_dir).is_ok() {
+                    let _ = fs::write(&cursor,
+                        FSEventStreamGetLatestEventId(stream).to_string());
+                }
                 CFRunLoopRun();
             }
             FSEventStreamRelease(stream);

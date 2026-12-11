@@ -9,7 +9,9 @@ use std::ptr::{NonNull, null, null_mut};
 
 pub struct DiskIndex {
     pub(crate) db: Db,
-    pub(crate) names: PathBuf,
+    file: PathBuf,
+    name_blocks: bool,
+    has_delta: bool,
     pub count: u64,
     pub at: i64,
     pub extra: bool,
@@ -20,13 +22,21 @@ impl DiskIndex {
     /// 索引文件不可读或查询事务失败时返回 `DISK_INDEX`。
     pub fn open(file: &Path) -> Result<Self> {
         let db = Db::open(file, false)?;
-        let count = u64::try_from(db.one_i("SELECT count FROM metadata WHERE version=1")?)
+        let (count, at, extra, name_blocks, has_delta) = {
+            let mut meta = db.prepare("SELECT count,at,extra,
+                EXISTS(SELECT 1 FROM pragma_table_info('name_blocks') WHERE name='first_entry'),
+                EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delta')
+                FROM metadata WHERE version=1")?;
+            if !meta.step()? { return Err(err("磁盘索引缺少元数据")); }
+            (meta.int(0), meta.int(1), meta.int(2) != 0, meta.int(3) != 0, meta.int(4) != 0)
+        };
+        let count = u64::try_from(count)
             .map_err(|_| err("磁盘索引数量无效"))?;
-        let at = db.one_i("SELECT at FROM metadata WHERE version=1")?;
-        let extra = db.one_i("SELECT extra FROM metadata WHERE version=1")? != 0;
         Ok(Self {
             db,
-            names: file.with_file_name("names.bin"),
+            file: file.to_owned(),
+            name_blocks,
+            has_delta,
             count,
             at,
             extra,
@@ -36,10 +46,7 @@ impl DiskIndex {
     /// # Errors
     /// 索引文件不可读或查询事务失败时返回 `DISK_INDEX`。
     pub fn visible_count(&self) -> Result<u64> {
-        let has_delta = self.db.one_i(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delta')",
-        )? != 0;
-        if !has_delta {
+        if !self.has_delta {
             return Ok(self.count);
         }
         let diff = self
@@ -54,23 +61,24 @@ impl DiskIndex {
     /// # Errors
     /// 索引文件不可读或查询事务失败时返回 `DISK_INDEX`。
     pub fn search(&self, q: &Query<'_>) -> Result<Page> {
+        self.search_with_readers(q, 4)
+    }
+
+    /// 在事务快照内搜索，按已并行的分卷数限制块读取连接。
+    fn search_with_readers(&self, q: &Query<'_>, readers: usize) -> Result<Page> {
         self.db.exec("BEGIN;")?;
-        let result = self.search_at_generation(q);
+        let result = self.search_at_generation(q, readers);
         let end = self.db.exec("ROLLBACK;");
         result.and_then(|page| end.map(|_| page))
     }
 
     /// 按当前代际执行搜索与分页。
-    fn search_at_generation(&self, q: &Query<'_>) -> Result<Page> {
+    fn search_at_generation(&self, q: &Query<'_>, readers: usize) -> Result<Page> {
+        let trace = search_timing_enabled().then(std::time::Instant::now);
         let cap = q.limit.min(10_000);
         let mut rows = Vec::new();
-        // Earlier isolated databases may not contain a delta table.
-        let delta_exists = self
-            .db
-            .one_i("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='delta'")?
-            != 0;
         let plain_browse = q.text.is_empty() && q.folder.is_none() && !q.regex;
-        let has_changes = delta_exists && self.db.one_i("SELECT EXISTS(SELECT 1 FROM delta)")? != 0;
+        let has_changes = self.has_delta && self.db.one_i("SELECT EXISTS(SELECT 1 FROM delta)")? != 0;
         let mut blocked = Vec::new();
         let mut added = Vec::new();
         let mut added_total = 0;
@@ -143,7 +151,8 @@ impl DiskIndex {
             while s.step()? {
                 rows.push(row(&s)?);
             }
-            return Ok(merge_page(rows, added, cap, self.visible_count()?));
+            let count = if has_changes { self.visible_count()? } else { self.count };
+            return Ok(merge_page(rows, added, cap, count));
         }
         let folded = q.text.to_lowercase();
         let trigram =
@@ -195,6 +204,7 @@ impl DiskIndex {
                 heap.push(id);
             }
         };
+        let names_start = trace.map(|_| std::time::Instant::now());
         if trigram {
             // A quoted case-folded trigram phrase is already an exact substring
             // match; joining the object table is only needed for a type filter.
@@ -211,11 +221,15 @@ impl DiskIndex {
             while scan.step()? {
                 take(scan.int(0));
             }
-        } else if self.names.is_file() {
+        } else if self.name_blocks || self.file.with_file_name("names.bin").is_file() {
             let needle = if q.case_sensitive { q.text } else { &folded };
-            scan_names(&self.names, self.count, |id, folder, original, lower| {
+            // Name blocks store valid UTF-8. A literal UTF-8 needle can be
+            // matched directly against the stored bytes, including the folded name.
+            let short = (compiled.is_none() && needle.len() >= 2 && needle.chars().count() <= 2)
+                .then(|| memchr::memmem::Finder::new(needle.as_bytes()));
+            let name_matches = |folder, original: &[u8], lower: &[u8]| {
                 if q.folder.is_some_and(|wanted| wanted != folder) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let name = if q.case_sensitive || lower.is_empty() {
                     original
@@ -225,20 +239,36 @@ impl DiskIndex {
                 let hit = if let Some(re) = &compiled {
                     re.is_match(std::str::from_utf8(name).map_err(|_| err("文件名不是 UTF-8"))?)
                 } else {
-                    match needle.as_bytes() {
-                        [] => true,
-                        [a] => name.contains(a),
-                        [a, b] => name.windows(2).any(|p| p[0] == *a && p[1] == *b),
-                        _ => std::str::from_utf8(name)
+                    match (needle.as_bytes(), short.as_ref()) {
+                        ([], _) => true,
+                        ([byte], _) => name.contains(byte),
+                        (_, Some(finder)) => finder.find(name).is_some(),
+                        (_, None) => std::str::from_utf8(name)
                             .map_err(|_| err("文件名不是 UTF-8"))?
                             .contains(needle),
                     }
                 };
-                if hit {
-                    take(id);
-                }
-                Ok(())
-            })?;
+                Ok(hit)
+            };
+            if self.name_blocks {
+                let (hits, page) = super::names::search_blocks(
+                    &self.db, &self.file, self.count, readers, after, cap + 1, short.as_ref(),
+                    |id, folder, original, lower| {
+                        let bit = id as usize;
+                        if blocked.get(bit / 64).is_some_and(|word| word & (1_u64 << (bit % 64)) != 0) {
+                            return Ok(false);
+                        }
+                        name_matches(folder, original, lower)
+                    },
+                )?;
+                total = hits;
+                heap = std::collections::BinaryHeap::from(page);
+            } else {
+                scan_names(&self.file.with_file_name("names.bin"), self.count, |id, folder, original, lower| {
+                    if name_matches(folder, original, lower)? { take(id); }
+                    Ok(())
+                })?;
+            }
         } else {
             let mut scan = self
                 .db
@@ -251,6 +281,7 @@ impl DiskIndex {
                 }
             }
         }
+        let names_end = trace.map(|_| std::time::Instant::now());
         let ids = heap.into_sorted_vec();
         let mut item = self.db.prepare("SELECT CASE WHEN d.path='' THEN '/'||o.name ELSE d.path||'/'||o.name END,
             o.name,o.kind,o.size,o.mtime,o.parent_mtime FROM objects o JOIN directories d ON d.id=o.parent WHERE o.id=?1")?;
@@ -262,8 +293,18 @@ impl DiskIndex {
             rows.push(row(&item)?);
             item.reset()?;
         }
+        if let (Some(started), Some(names_start), Some(names_end)) = (trace, names_start, names_end) {
+            eprintln!("disk_query_parts mode={} overlay_us={} names_us={} rows_us={}",
+                if trigram { "trigram" } else { "scan" }, (names_start - started).as_micros(),
+                (names_end - names_start).as_micros(), names_end.elapsed().as_micros());
+        }
         Ok(merge_page(rows, added, cap, total + added_total))
     }
+}
+
+pub(crate) fn search_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DISKSEEK_SEARCH_TIMING").is_some())
 }
 
 /// 合并多个分卷索引的查询结果。
@@ -276,7 +317,7 @@ pub(crate) fn search_shards<'a>(
         return std::thread::scope(|scope| {
             let workers: Vec<_> = files
                 .iter()
-                .map(|file| scope.spawn(move || query_shard(file, q)))
+                .map(|file| scope.spawn(move || query_shard(file, q, 1)))
                 .collect();
             merge_shards(
                 workers
@@ -286,13 +327,14 @@ pub(crate) fn search_shards<'a>(
             )
         });
     }
-    merge_shards(files.into_iter().map(|file| query_shard(file, q)), q.limit)
+    let readers = if files.len() == 1 { 4 } else { 1 };
+    merge_shards(files.into_iter().map(|file| query_shard(file, q, readers)), q.limit)
 }
 
 /// 查询单个分卷。
-fn query_shard(file: &Path, q: &Query<'_>) -> Result<(Page, i64, bool)> {
+fn query_shard(file: &Path, q: &Query<'_>, readers: usize) -> Result<(Page, i64, bool)> {
     let index = DiskIndex::open(file)?;
-    Ok((index.search(q)?, index.at, index.extra))
+    Ok((index.search_with_readers(q, readers)?, index.at, index.extra))
 }
 
 /// 归并各分卷页并生成总游标。

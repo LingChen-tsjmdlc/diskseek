@@ -1,26 +1,27 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-
 mod appearance;
 mod client;
 mod engine;
 mod window;
 
-use diskseek::{config, data, ipc, json};
-
 use gpui_kit::*;
 
-/// 界面入口；带 --index-worker 时转为后台索引进程。
-fn main() {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--index-worker") {
-        if let Err(error) = engine::run_worker(args.next().as_deref()) {
-            eprintln!("{}", error.to_json());
-            std::process::exit(error.exit_code());
-        }
-        return;
+/// 运行由窗口启动的共享后台进程。
+pub(crate) fn run_worker(path: Option<&str>) {
+    if let Err(error) = engine::run_worker(path) {
+        eprintln!("{}", error.to_json());
+        std::process::exit(error.exit_code());
     }
+}
+
+/// 打开搜索窗口，按需连接或启动共享索引服务。
+pub(crate) fn run(args: &[String]) {
+    unsafe extern "system" {
+        fn FreeConsole() -> i32;
+    }
+    // 命令行动作保留控制台。仅在打开窗口时释放双击启动所分配的控制台。
+    unsafe { FreeConsole() };
     #[cfg(debug_assertions)]
-    let fixture = match std::env::args().nth(1).as_deref() {
+    let fixture = match args.first().map(String::as_str) {
         Some("--visual-fixture-light") => Some(WindowAppearance::Light),
         Some("--visual-fixture-dark") => Some(WindowAppearance::Dark),
         _ => None,
@@ -30,7 +31,7 @@ fn main() {
     let client = if fixture.is_some() {
         Err(client::Failure::new("VISUAL_FIXTURE", ""))
     } else {
-        client::Client::from_args()
+        client::Client::from_args(args)
     };
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);

@@ -1,5 +1,4 @@
 pub mod snapshot;
-#[cfg(windows)]
 pub mod disk;
 
 use crate::json::Json;

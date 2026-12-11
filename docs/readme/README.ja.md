@@ -22,7 +22,7 @@ diskseek search --text readme
 
 ## クイックスタート
 
-Windows では `diskseek-ui.exe` をダブルクリックします。起動中の索引サービスがあれば再利用し、なければバックグラウンドで起動します。初回構築中でもキーワードを入力でき、完了すると結果が表示されます。ウィンドウは Windows のライト／ダークテーマに追従し、再起動は不要です。ウィンドウを閉じてもサービスは残ります。
+Windows では `diskseek.exe` をダブルクリックします。起動中の索引サービスがあれば再利用し、なければバックグラウンドで起動します。初回構築中でもキーワードを入力でき、完了すると結果が表示されます。ウィンドウは Windows のライト／ダークテーマに追従し、再起動は不要です。ウィンドウを閉じてもサービスは残ります。
 
 ターミナルから使う場合：
 
@@ -32,21 +32,19 @@ diskseek serve
 diskseek search --text readme
 ```
 
-`build` が初回インデックスを書き、`serve` が鮮度維持と応答を行い、`search` が稼働中のサービスに接続します。サービスが無い場合、`search` は古い結果を黙って返さず `SERVICE_NOT_RUNNING` を返します。
+`build` は SQLite インデックスを作成・更新します。`serve` は索引を更新し、`search` は起動中のサービスに接続します。
 
 ## 7 つのアクション
 
 | アクション | 内容                                   |
 | ---------- | -------------------------------------- |
-| `build`    | ルートを走査してスナップショットを書く |
+| `build`    | SQLite インデックスを作成・更新する |
 | `serve`    | 常駐して変更を監視し応答する           |
 | `search`   | 1 回検索する                           |
 | `status`   | 状態・進捗・件数・採取方式を返す       |
 | `rescan`   | 再スキャンを要求する                   |
 | `shutdown` | 常駐サービスを停止する                 |
 | `bench`    | 繰り返し検索を計測する                 |
-
-Windows 限定の**実験的**コマンドがもう 2 つあります。`index-lab` はディスク上の SQLite インデックスを作成・検査し、`serve-disk-preview` はそれを使う独立サービスを起動します。専用ソケットとデータディレクトリを使い、既定のサービスは置き換えません。
 
 ## 設定
 
@@ -65,7 +63,7 @@ reconcile_interval_secs = 300
 | ------------------------- | ---------------------------------- | -------------------------------------------------- |
 | `roots`                   | 空（Windows は固定ディスク）       | 索引対象ディレクトリ                               |
 | `excludes`                | `**/.git/**`, `**/node_modules/**` | 除外パターン                                       |
-| `snapshot_path`           | `~/.diskseek/index/index.snap`     | A/B スロット付きスナップショット                   |
+| `paths.disk_index` | `~/.diskseek/disk-index` | 現在の SQLite インデックスのディレクトリ |
 | `socket_path`             | `~/.diskseek/diskseek.sock`        | UI・CLI・サービス間のローカルソケット              |
 | `service_record_path`     | `~/.diskseek/changes.log`          | スナップショット外の変更ログ                       |
 | `state_dir`               | `~/.diskseek/state`                | 作業状態                                           |
@@ -83,9 +81,9 @@ reconcile_interval_secs = 300
 
 初回スキャンは Windows の**マスターファイルテーブル**（NTFS が持つ名前の一覧）を優先します。属性はディレクトリ単位でまとめて読み、ディレクトリ読み取りは階層ごとに並列化します。読めないボリュームだけがディレクトリ走査にフォールバックします。
 
-その後、NTFS ボリュームごとに**変更ジャーナル**を持ちます。ジャーナルが残っていれば差分だけを再生し、切れた・ディスクが替わった・判断できない変更があれば、そのボリュームのルートだけを再スキャンします。ジャーナル位置はインデックスと同じスナップショットに保存されます。macOS はファイルシステムイベント、Linux はマウントポイント監視です。`status` の `collector_mode` と `degraded_reason` が実際の方式と降格を明かします。
+その後、NTFS ボリュームごとに**変更ジャーナル**を持ちます。ジャーナルが残っていれば差分だけを再生し、切れた・ディスクが替わった・判断できない変更があれば、そのボリュームのルートだけを再スキャンします。ジャーナル位置は SQLite インデックスに保存されます。macOS はファイルシステムイベント、Linux はマウントポイント監視です。`status` の `collector_mode` と `degraded_reason` が実際の方式と降格を明かします。
 
-Windows では `highestAvailable` を要求します。権限があればマスターファイルテーブルを読み、標準ユーザーなら走査に退きます。`status` の `elevated` は実際の権限状態を返します。
+権限があれば Windows のマスターファイルテーブルと USN ジャーナルを読み取れます。標準ユーザーはディレクトリの走査で索引を作れます。`status.elevated` にサービスの実際の権限が表示されます。
 
 ## 状態とエラー
 
@@ -108,10 +106,10 @@ Windows では `highestAvailable` を要求します。権限があればマス�
 ソースから起動：
 
 ```powershell
-cargo run --manifest-path .\ui\Cargo.toml --locked
+cargo run --locked
 ```
 
-UI は独立した `ui/` crate で、CLI と同じ `diskseek` ライブラリにリンクします。`gpui-kit` 0.12.0 に依存します。
+Windows ではウィンドウと CLI が同じ `diskseek.exe` を使い、サービスと SQLite インデックスを共有します。
 
 ## ソースからビルド
 
@@ -123,7 +121,6 @@ UI は独立した `ui/` crate で、CLI と同じ `diskseek` ライブラリに
 
 ```powershell
 cargo build --release --locked
-cargo build --release --locked --manifest-path .\ui\Cargo.toml
 cargo test --release --locked
 ```
 
@@ -151,7 +148,7 @@ src/
   platform/   Windows / macOS / Linux 固有コード
   serve/      常駐サービスとディスクインデックスプレビュー
   main.rs     CLI
-ui/           Windows デスクトップアプリ
+  ui/           Windows デスクトップアプリ
 docs/        ビルドガイドとインターフェース説明
 ```
 

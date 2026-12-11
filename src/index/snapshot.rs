@@ -305,7 +305,6 @@ pub fn load_with_checkpoint(base: &Path) -> Result<Loaded> {
 
 /// Read a legacy snapshot sequentially. The caller must stage its writes and
 /// publish them only after this returns: the checksum is verified last.
-#[cfg(windows)]
 /// # Errors
 /// 快照损坏、版本不兼容或校验失败时返回错误。
 pub(crate) fn stream_file(path: &Path, mut visit: impl FnMut(Entry) -> Result<()>)

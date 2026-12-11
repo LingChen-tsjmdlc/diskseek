@@ -4,7 +4,7 @@ mod render;
 mod results;
 mod search;
 mod status;
-use crate::{
+use crate::ui::{
     appearance,
     client::{Client, Failure, Kind, Page, Row, Status},
     engine::{Connection, Engine},
@@ -44,7 +44,7 @@ pub(crate) const SEARCH_HEIGHT: f32 = 38.;
 pub(crate) const HEADER_HEIGHT: f32 = 32.;
 pub(crate) const ROW_HEIGHT: f32 = 37.;
 pub(crate) const FOOTER_HEIGHT: f32 = 34.;
-pub(crate) const APP_ICON: &[u8] = include_bytes!("../diskseek-icon.svg");
+pub(crate) const APP_ICON: &[u8] = include_bytes!("diskseek-icon.svg");
 pub(crate) const FILTER_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M3.6 5.2h12.8M5.8 10h8.4m-5.9 4.8h3.4" fill="none" stroke="black" stroke-width="1.55" stroke-linecap="round"/></svg>"#;
 
 

@@ -13,7 +13,6 @@ pub(crate) fn disk_groups(cfg:&Config) -> std::collections::BTreeMap<String,Conf
         (drive.unwrap_or_else(||"other".into()),part)
     }).collect()
 }
-#[cfg(windows)]
 /// 判断路径是否落在指定根范围内。
 pub(crate) fn in_disk_scope(path:&str,roots:&[String])->bool {
     roots.iter().any(|root| {
@@ -21,7 +20,6 @@ pub(crate) fn in_disk_scope(path:&str,roots:&[String])->bool {
         path==root || path.strip_prefix(&*root).is_some_and(|tail|tail.starts_with('/'))
     })
 }
-#[cfg(windows)]
 /// 判断路径是否已被某个重建根节点覆盖。
 pub(crate) fn covered_path(mut path: &str, roots: &HashSet<String>) -> bool {
     loop {

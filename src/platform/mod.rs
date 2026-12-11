@@ -25,6 +25,31 @@ pub trait NativeCollector: Send {
     fn degraded_reason(&self) -> Option<String>;
 }
 
+/// 把系统路径转成索引使用的路径。
+pub(crate) fn index_path(path: &str) -> String {
+    #[cfg(windows)]
+    return usn::disk_path(path);
+    #[cfg(unix)]
+    path.to_owned()
+}
+
+/// 返回适用于路径的磁盘索引分组。
+pub(crate) fn disk_group(#[cfg_attr(unix, allow(unused_variables))] path: &str) -> String {
+    #[cfg(windows)]
+    if let Some(volume) = mft::volume_of(path) {
+        return volume;
+    }
+    "other".into()
+}
+
+/// 创建供磁盘索引使用的原生采集器。
+pub(crate) fn create_for_index(cfg: &Config) -> Result<Box<dyn NativeCollector>> {
+    #[cfg(windows)]
+    return windows::create_bounded(cfg);
+    #[cfg(unix)]
+    create(cfg)
+}
+
 #[cfg(windows)]
 /// 按平台创建原生采集器。
 /// # Errors

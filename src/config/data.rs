@@ -13,6 +13,7 @@ const DEFAULT_CONFIG: &str = "\
 
 [paths]
 # snapshot = \"~/.diskseek/index/index.snap\"
+# disk_index = \"~/.diskseek/disk-index\"
 # socket = \"~/.diskseek/diskseek.sock\"
 # service_record = \"~/.diskseek/changes.log\"
 # state = \"~/.diskseek/state\"
@@ -101,6 +102,22 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 为新建的索引代设置仅本用户可用的目录权限。
+pub(crate) fn create_index_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return crate::platform::security::Security::owner_and_system(true)?.create_new_dir(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+}
+
+/// 恢复现有索引目录的私有权限。
+pub(crate) fn protect_index_dir(path: &Path) -> Result<()> {
+    private_dir(path).map_err(|error| permission(path, error))
+}
+
 /// 以受限权限创建文件。
 fn private_file(path: &Path) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
@@ -129,10 +146,6 @@ pub fn ensure() -> Result<()> {
     use std::io::Write;
     let r = root()?;
     private_dir(&r).map_err(|e| permission(&r, e))?;
-    for sub in ["index", "state"] {
-        let d = r.join(sub);
-        private_dir(&d).map_err(|e| permission(&d, e))?;
-    }
     let p = r.join("config.toml");
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -158,10 +171,11 @@ pub fn protect_file(path: &str) -> Result<()> {
     private_file(p).map_err(|e| permission(p, e))
 }
 
-/// 确保状态目录存在并受限。
+/// 在保存 macOS 文件系统事件游标时准备状态目录。
 /// # Errors
 /// 目录或文件权限不足时返回错误。
-pub fn ensure_state_dir(dir: &str) -> Result<()> {
+#[cfg(target_os = "macos")]
+pub(crate) fn ensure_state_dir(dir: &str) -> Result<()> {
     let path = Path::new(dir);
     if path == root()?.join("state") {
         return private_dir(path).map_err(|e| permission(path, e));

@@ -11,6 +11,7 @@ pub struct Config {
     pub socket_path: String,
     pub service_record_path: String,
     pub state_dir: String,
+    pub disk_index_path: String,
     pub reconcile_interval_secs: u64,
     pub poll_interval_secs: u64,
     pub low_priority: bool,
@@ -36,9 +37,13 @@ impl Default for Config {
             roots: Vec::new(),
             excludes: vec!["**/.git/**".into(), "**/node_modules/**".into()],
             snapshot_path: "~/.diskseek/index/index.snap".into(),
+            #[cfg(windows)]
+            socket_path: "diskseek-preview-ui".into(),
+            #[cfg(not(windows))]
             socket_path: "~/.diskseek/diskseek.sock".into(),
             service_record_path: "~/.diskseek/changes.log".into(),
             state_dir: "~/.diskseek/state".into(),
+            disk_index_path: "~/.diskseek/disk-index".into(),
             reconcile_interval_secs: 300,
             poll_interval_secs: 2,
             low_priority: true,
@@ -187,6 +192,7 @@ fn apply_toml(cfg: &mut Config, text: &str) -> Result<()> {
             ("paths.socket", Val::Str(x)) => cfg.socket_path = x,
             ("paths.service_record", Val::Str(x)) => cfg.service_record_path = x,
             ("paths.state", Val::Str(x)) => cfg.state_dir = x,
+            ("paths.disk_index", Val::Str(x)) => cfg.disk_index_path = x,
             ("freshness.reconcile_interval_secs", Val::Int(n)) =>
                 cfg.reconcile_interval_secs = positive(n, line_no, &key)?,
             ("freshness.poll_interval_secs", Val::Int(n)) =>
@@ -216,10 +222,8 @@ fn apply_toml(cfg: &mut Config, text: &str) -> Result<()> {
 pub fn load(path: Option<&str>) -> Result<Config> {
     if path.is_none() { crate::data::ensure()?; }
     let cfg = load_readonly(path)?;
-    crate::data::ensure_parent(&cfg.snapshot_path)?;
     crate::data::ensure_parent(&cfg.service_record_path)?;
     crate::data::ensure_parent(&cfg.socket_path)?;
-    crate::data::ensure_state_dir(&cfg.state_dir)?;
     Ok(cfg)
 }
 
@@ -245,6 +249,7 @@ pub fn load_readonly(path: Option<&str>) -> Result<Config> {
     cfg.socket_path = crate::data::expand(&cfg.socket_path)?;
     cfg.service_record_path = crate::data::expand(&cfg.service_record_path)?;
     cfg.state_dir = crate::data::expand(&cfg.state_dir)?;
+    cfg.disk_index_path = crate::data::expand(&cfg.disk_index_path)?;
     Ok(cfg)
 }
 

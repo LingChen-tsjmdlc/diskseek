@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::{
+use crate::ui::{
     appearance,
     client::{Client, Failure, Kind, Page, Row, Status},
     engine::{Connection, Engine},
@@ -213,8 +213,10 @@ impl Render for SearchWindow {
         let progress = self
             .status
             .as_ref()
-            .and_then(|s| s.progress.as_ref())
-            .map(|(_, percent)| *percent);
+            .and_then(|s| s.progress.as_ref());
+        let working = progress.is_some() || self.busy || self.rescanning
+            || (self.client.is_some() && self.connection_error.is_none() && self.status.is_none())
+            || self.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "building" | "catching_up"));
         let status = div()
             .flex()
             .items_center()
@@ -247,27 +249,31 @@ impl Render for SearchWindow {
                     .text_color(muted)
                     .child(self.status_line()),
             )
-            .when_some(progress, |bar, value| {
+            .when(working, |bar| {
+                let percent = progress.and_then(|progress| progress.percent);
+                let count_text = progress.filter(|progress| progress.processed > 0)
+                    .map(|progress| format!("{} 项", group_digits(progress.processed)));
                 bar.child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
                         .flex_shrink_0()
-                        .child(
-                            Progress::new("catch-up-progress")
-                                .accessibility_label("追平进度")
-                                .w(px(74.))
-                                .color(accent)
-                                .value(value as f32),
-                        )
-                        .child(
-                            div()
-                                .w(px(58.))
-                                .text_right()
-                                .text_color(muted)
-                                .child(format!("{value:.2}%")),
-                        ),
+                        .map(|indicators| if let Some(value) = percent {
+                            indicators.child(
+                                Progress::new("catch-up-progress")
+                                    .accessibility_label("追平进度")
+                                    .w(px(74.)).color(accent).value(value as f32),
+                            ).child(div().w(px(58.)).text_right().text_color(muted).child(format!("{value:.2}%")))
+                        } else {
+                            indicators.child(
+                                div().w(px(74.)).h(px(5.)).relative().overflow_hidden().rounded_full().bg(theme.border)
+                                    .child(div().absolute().top_0().h_full().w(px(24.)).rounded_full().bg(accent)
+                                        .with_animation("activity-progress", Animation::new(Duration::from_millis(1_100)).repeat(),
+                                            |segment, phase| segment.left(px(-24. + phase * 98.)))),
+                            )
+                        })
+                        .when_some(count_text, |indicators, count| indicators.child(div().text_color(muted).child(count))),
                 )
             })
             .child(

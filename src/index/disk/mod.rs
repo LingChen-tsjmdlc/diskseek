@@ -3,9 +3,12 @@
 //! until it passes the real-size and low-memory acceptance checks.
 #![allow(unused_imports)]
 mod db;
+mod names;
 mod build;
 mod query;
 mod update;
+#[cfg(any(windows, test))]
+mod repair;
 #[cfg(test)]
 mod tests;
 use super::{Entry, Index, snapshot};
@@ -13,12 +16,23 @@ use crate::error::{AppError, Result};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
-pub use build::{build_mft, build_walk};
+#[cfg(windows)]
+pub use build::build_mft;
+pub use build::build_walk;
+#[cfg(windows)]
+pub(crate) use build::build_mft_reported;
+pub(crate) use build::{RebuildProgress, build_walk_reported};
 pub use query::DiskIndex;
 pub use update::{compact, import_snapshot, update};
 pub(crate) use db::{err, io_err, str_c, ROW, DONE, OK, CACHE_KIB, READ_CACHE_KIB, Db, Stmt, Writer, SCHEMA, build_index};
-pub(crate) use query::search_shards;
-pub(crate) use update::{apply, checkpoint, import_filtered, with_directory_lookup, write_checkpoint};
+pub(crate) use query::{search_shards, search_timing_enabled};
+pub(crate) use update::{apply, checkpoint, import_filtered, write_checkpoint};
+#[cfg(windows)]
+pub(crate) use update::{apply_unbounded, compact_reported, with_directory_lookup, DELTA_LIMIT_CODE};
+#[cfg(windows)]
+pub(crate) use repair::{apply_mft_diff, fold_mft_scan, scan_mft_for_repair};
+#[cfg(windows)]
+pub(crate) use names::upgrade_names;
 
 pub struct Import {
     pub file: PathBuf,

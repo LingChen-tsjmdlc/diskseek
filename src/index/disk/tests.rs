@@ -8,16 +8,13 @@ use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 
     use super::*;
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
         /// 创建隔离的测试目录。
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let path =
                 std::env::temp_dir().join(format!("diskseek-lab-{}-{label}", std::process::id()));
-            crate::platform::security::Security::owner_and_system(true)
-                .unwrap()
-                .create_new_dir(&path)
-                .unwrap();
+            crate::data::create_index_dir(&path).unwrap();
             Self(path)
         }
     }
@@ -26,6 +23,127 @@ use std::ptr::{NonNull, null, null_mut};
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn mft_diff_commits_only_changes_and_keeps_the_existing_reader_snapshot() {
+        let fixture = Fixture::new("mft-diff");
+        let entry = |path: &str, mtime: i64| Entry {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir: false,
+            size: 5,
+            mtime,
+            parent_mtime: 10,
+        };
+        let initial = snapshot::Checkpoint { watermark: 4, ..Default::default() };
+        let next = snapshot::Checkpoint { watermark: 9, ..Default::default() };
+        let out = build_index(&fixture.0.join("old"), |db, put| {
+            db.exec("INSERT INTO file_ids VALUES('C',1,'C:/blocked'),('C',2,'C:/gone'),('C',3,'C:/before')")?;
+            write_checkpoint(db, &initial)?;
+            for path in ["C:/blocked/keep", "C:/gone", "C:/keep", "C:/revert"] {
+                put(entry(path, 1))?;
+            }
+            Ok((0, true))
+        }).unwrap();
+        update(&out.file, [entry("C:/revert", 2), entry("C:/transient", 1)], []).unwrap();
+
+        let scan = db::create_database(&fixture.0.join("scan")).unwrap();
+        let stage = Db::open(&scan, true).unwrap();
+        stage.exec(repair::SCAN_TABLES).unwrap();
+        stage.exec("INSERT INTO unreadable VALUES('C:/blocked');
+            INSERT INTO unreadable_trees VALUES('C:/blocked/','C:/blocked0');
+            INSERT INTO file_ids VALUES('C',3,'C:/after');").unwrap();
+        build::stage_entries(&stage, None, |put| {
+            put(entry("C:/added", 1))?;
+            let mut unchanged = entry("C:/keep", 1);
+            unchanged.parent_mtime = 11;
+            put(unchanged)?;
+            put(entry("C:/revert", 1))
+        }).unwrap();
+        drop(stage);
+
+        let reader = Db::open(&out.file, false).unwrap();
+        reader.exec("BEGIN;").unwrap();
+        assert_eq!(reader.one_i("SELECT count(*) FROM delta WHERE path='C:/transient'").unwrap(), 1);
+        let failed = repair::apply_mft_diff(&out.file, &scan, &next, false, || Err(err("journal rolled over")));
+        assert!(failed.is_err());
+        assert_eq!(checkpoint(&out.file).unwrap(), Some(initial));
+        assert_eq!(repair::apply_mft_diff(&out.file, &scan, &next, false, || Ok(())).unwrap(), 4);
+        assert_eq!(reader.one_i("SELECT count(*) FROM delta WHERE path='C:/transient'").unwrap(), 1);
+        reader.exec("ROLLBACK;").unwrap();
+        assert_eq!(checkpoint(&out.file).unwrap(), Some(next));
+        assert_eq!(reader.one_i("SELECT count(*) FROM objects").unwrap(), 4);
+        assert_eq!(reader.one_i("SELECT count(*) FROM delta").unwrap(), 2);
+        assert_eq!(reader.one_i("SELECT count(*) FROM file_ids WHERE path IN ('C:/blocked','C:/after')").unwrap(), 2);
+        assert_eq!(DiskIndex::open(&out.file).unwrap().visible_count().unwrap(), 4);
+        let visible = DiskIndex::open(&out.file).unwrap().search(&Query {
+            text: "", limit: 10, cursor: None, case_sensitive: false, regex: false, folder: None,
+        }).unwrap().rows;
+        assert_eq!(visible.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            ["C:/added", "C:/blocked/keep", "C:/keep", "C:/revert"]);
+    }
+
+    #[test]
+    /// 验证分块扫描合并总数，并按照原始条目顺序应用游标。
+    fn short_search_merges_name_block_ranges_in_order() {
+        let fixture = Fixture::new("parallel-names");
+        let file = fixture.0.join("index.sqlite");
+        std::fs::File::create(&file).unwrap();
+        let db = Db::open(&file, true).unwrap();
+        let mut blocks = super::names::NameBlocks::new(&db).unwrap();
+        for id in 1..=24 {
+            let name = if id % 2 == 0 { "AB.txt" } else { "clear.txt" };
+            blocks.put(name, false).unwrap();
+            blocks.flush().unwrap();
+        }
+        drop(blocks);
+        let short = memchr::memmem::Finder::new(b"ab");
+        for finder in [None, Some(&short)] {
+            let (total, page) = super::names::search_blocks(&db, &file, 24, 4, 8, 3, finder,
+                |_, _, _, lower| Ok(lower.starts_with(b"ab"))).unwrap();
+            assert_eq!(total, 12);
+            assert_eq!(page, vec![10, 12, 14]);
+        }
+    }
+
+    #[test]
+    fn short_unicode_search_respects_spelling_boundaries_and_overlay() {
+        let root = Fixture::new("unicode-short-search");
+        let entry = |path: &str, is_dir| Entry {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            is_dir,
+            size: 1,
+            mtime: 1,
+            parent_mtime: 1,
+        };
+        let out = build_index(&root.0.join("base"), |_, put| {
+            // The original name ends in 乙, and the folded name begins in 甲.
+            put(entry("C:/a/甲É乙", false))?;
+            put(entry("C:/b/乙甲", true))?;
+            put(entry("C:/c/pre乙甲post", false))?;
+            put(entry("C:/d/É图", false))?;
+            Ok((1, false))
+        }).unwrap();
+        let index = DiskIndex::open(&out.file).unwrap();
+        let query = |text, case_sensitive, cursor, folder| Query {
+            text, limit: 1, cursor, case_sensitive, regex: false, folder,
+        };
+        let page = index.search(&query("乙甲", false, None, None)).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.rows[0].path, "C:/b/乙甲");
+        let next = index.search(&query("乙甲", false, page.cursor.as_deref(), None)).unwrap();
+        assert_eq!(next.rows[0].path, "C:/c/pre乙甲post");
+        assert_eq!(index.search(&query("é图", false, None, None)).unwrap().total, 1);
+        assert_eq!(index.search(&query("é图", true, None, None)).unwrap().total, 0);
+        assert_eq!(index.search(&query("É图", true, None, None)).unwrap().total, 1);
+
+        update(&out.file, [entry("C:/0/新乙甲", false)], ["C:/b/乙甲".into()]).unwrap();
+        let page = index.search(&query("乙甲", false, None, None)).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.rows[0].path, "C:/0/新乙甲");
+        assert_eq!(index.search(&query("乙甲", false, None, Some(true))).unwrap().total, 0);
     }
 
     #[test]

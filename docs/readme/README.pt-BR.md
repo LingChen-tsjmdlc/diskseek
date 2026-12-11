@@ -22,7 +22,7 @@ diskseek search --text readme
 
 ## Início rápido
 
-No Windows, dê dois cliques em `diskseek-ui.exe`. Ele reaproveita um serviço em
+No Windows, dê dois cliques em `diskseek.exe`. Ele reaproveita um serviço em
 execução ou inicia um em segundo plano. Você pode digitar enquanto o primeiro
 índice é construído; os resultados aparecem ao terminar. A janela segue o tema
 claro/escuro do Windows sem reiniciar. Fechar a janela não encerra o serviço.
@@ -35,26 +35,19 @@ diskseek serve
 diskseek search --text readme
 ```
 
-`build` escreve o primeiro índice, `serve` mantém tudo atualizado e responde, e
-`search` se conecta ao serviço. Sem serviço, `search` retorna
-`SERVICE_NOT_RUNNING` em vez de entregar dados antigos silenciosamente.
+`build` prepara o índice SQLite. `serve` mantém o índice atualizado e responde às consultas. `search` se conecta ao serviço em execução.
 
 ## As sete ações
 
 | Ação       | O que faz                                   |
 | ---------- | ------------------------------------------- |
-| `build`    | Percorre as raízes e escreve um snapshot    |
+| `build`    | Cria ou atualiza o índice SQLite |
 | `serve`    | Fica residente, observa mudanças e responde |
 | `search`   | Executa uma busca                           |
 | `status`   | Estado, progresso, contagem e coletor       |
 | `rescan`   | Pede uma reconciliação                      |
 | `shutdown` | Encerra o serviço residente                 |
 | `bench`    | Cronometra buscas repetidas                 |
-
-Há mais dois comandos **experimentais**, só no Windows: `index-lab` cria ou
-inspeciona um índice SQLite em disco e `serve-disk-preview` inicia um serviço
-separado que o utiliza. Usam socket e diretório de dados próprios e não
-substituem o serviço padrão.
 
 ## Configuração
 
@@ -74,7 +67,7 @@ reconcile_interval_secs = 300
 | ------------------------- | ------------------------------------ | ------------------------------------------------- |
 | `roots`                   | vazio (Windows: discos fixos locais) | Diretórios a indexar                              |
 | `excludes`                | `**/.git/**`, `**/node_modules/**`   | Padrões ignorados                                 |
-| `snapshot_path`           | `~/.diskseek/index/index.snap`       | Snapshot com slot A/B                             |
+| `paths.disk_index` | `~/.diskseek/disk-index` | Diretório do índice SQLite em uso |
 | `socket_path`             | `~/.diskseek/diskseek.sock`          | Canal local entre UI, CLI e serviço               |
 | `service_record_path`     | `~/.diskseek/changes.log`            | Diário de mudanças fora do snapshot               |
 | `state_dir`               | `~/.diskseek/state`                  | Estado de trabalho                                |
@@ -103,9 +96,7 @@ A posição do diário fica no mesmo snapshot do índice. No macOS usam-se event
 do sistema de arquivos; no Linux, pontos de montagem. `status` informa o modo
 real por `collector_mode` e `degraded_reason`.
 
-No Windows o executável pede `highestAvailable`. Com permissões suficientes lê
-a tabela mestra; um usuário padrão cai na travessia de diretórios.
-`elevated` em `status` mostra o estado real das permissões.
+Com permissões suficientes, o Windows lê a tabela mestra e o diário USN. Um usuário padrão pode indexar percorrendo diretórios. `status.elevated` indica as permissões do serviço.
 
 ## Estado e erros
 
@@ -132,11 +123,10 @@ de status muda sem recarregar a tabela, então a rolagem e a seleção sobrevive
 Para rodar do código-fonte:
 
 ```powershell
-cargo run --manifest-path .\ui\Cargo.toml --locked
+cargo run --locked
 ```
 
-A UI é um crate separado (`ui/`) que liga a mesma biblioteca `diskseek` da CLI.
-Depende de `gpui-kit` 0.12.0.
+No Windows, a janela e a linha de comando usam `diskseek.exe` e compartilham um serviço e um índice SQLite.
 
 ## Compilar do código-fonte
 
@@ -148,7 +138,6 @@ Depende de `gpui-kit` 0.12.0.
 
 ```powershell
 cargo build --release --locked
-cargo build --release --locked --manifest-path .\ui\Cargo.toml
 cargo test --release --locked
 ```
 
@@ -181,7 +170,7 @@ src/
   platform/   código específico de Windows / macOS / Linux
   serve/      serviço residente e prévia do índice em disco
   main.rs     CLI
-ui/           app desktop para Windows
+  ui/           app desktop para Windows
 docs/         guia de build e notas de interface
 ```
 

@@ -22,7 +22,8 @@ diskseek search --text readme
 
 ## Quick start
 
-On Windows, double-click `diskseek-ui.exe`. It reuses a running index service,
+On Windows, double-click `diskseek.exe` to open the search window. Run the same
+executable with a command in a terminal. The window reuses the running index service,
 or starts one in the background. You can type while the first index is being
 built; results appear when it is ready. The window follows the Windows light
 and dark theme without a restart. Closing the window leaves the index service
@@ -32,30 +33,25 @@ From a terminal:
 
 ```powershell
 diskseek build --root C:/
-diskseek serve
+diskseek serve --root C:/
 diskseek search --text readme
 ```
 
-`build` writes the first index, `serve` keeps it fresh and answers queries, and
-`search` connects to the running service. Without a running service, `search`
-reports `SERVICE_NOT_RUNNING` instead of silently returning stale data.
+`build` prepares the SQLite index. `serve` keeps the index fresh and answers queries over the local channel. `search` connects to the running service.
+
+Linux and macOS use the same SQLite storage. Set the roots in the configuration file or pass `--root` to `build` and `serve`.
 
 ## The seven actions
 
 | Action     | What it does                                             |
 | ---------- | -------------------------------------------------------- |
-| `build`    | Walks the roots and writes an index snapshot             |
+| `build`    | Builds or refreshes the SQLite index |
 | `serve`    | Runs in the background, watches changes, answers queries |
 | `search`   | Runs one query                                           |
 | `status`   | Reports state, progress, index size and collector mode   |
 | `rescan`   | Requests a fresh reconciliation                          |
 | `shutdown` | Stops the resident service                               |
 | `bench`    | Times repeated queries                                   |
-
-Two more commands are **experimental** and only on Windows: `index-lab` builds
-or inspects an on-disk SQLite index, and `serve-disk-preview` starts a separate
-service that uses it. They use their own socket and data directory and do not
-replace the default service.
 
 ## Configuration
 
@@ -75,9 +71,10 @@ reconcile_interval_secs = 300
 | ------------------------- | ----------------------------------- | ---------------------------------------------------- |
 | `roots`                   | empty (Windows: local fixed drives) | Directories to index                                 |
 | `excludes`                | `**/.git/**`, `**/node_modules/**`  | Patterns to skip                                     |
-| `snapshot_path`           | `~/.diskseek/index/index.snap`      | Index snapshot, with an A/B slot                     |
-| `socket_path`             | `~/.diskseek/diskseek.sock`         | Local channel between UI, CLI and service            |
-| `service_record_path`     | `~/.diskseek/changes.log`           | Change journal outside the snapshot                  |
+| `paths.disk_index`        | `~/.diskseek/disk-index`            | Live SQLite index directory                          |
+| `paths.snapshot`          | `~/.diskseek/index/index.snap`      | Source for importing legacy A/B snapshots            |
+| `paths.socket`            | Windows named pipe or `~/.diskseek/diskseek.sock` | Shared local service channel |
+| `paths.service_record`    | `~/.diskseek/changes.log`           | Optional Linux daemon event log                      |
 | `state_dir`               | `~/.diskseek/state`                 | Working state                                        |
 | `reconcile_interval_secs` | `300`                               | Background reconciliation interval                   |
 | `poll_interval_secs`      | `2`                                 | Poll interval for the fallback collector             |
@@ -100,13 +97,11 @@ be read that way, only that volume falls back to walking directories.
 After that, each NTFS volume has its own **change journal**. A volume whose
 journal is intact replays only what changed; a volume with a broken journal, a
 swapped disk, or an unresolvable change rescans only its own roots. The journal
-position is stored in the same snapshot as the index. On macOS the collector
+position is stored in the SQLite index. On macOS the collector
 uses file system events; on Linux it listens on mount points. `status` tells you
 which collector is active through `collector_mode` and `degraded_reason`.
 
-The executable requests `highestAvailable` on Windows. With enough rights it
-reads the master file table; a standard user falls back to directory walking.
-`status` reports the actual state in `elevated`.
+With sufficient permissions, Windows can use the NTFS master file table and USN journal. Standard users can index by walking directories. `status.elevated` reports the service's actual privileges.
 
 ## Status and errors
 
@@ -133,11 +128,10 @@ updates.
 Build it from source at the repository root:
 
 ```powershell
-cargo run --manifest-path .\ui\Cargo.toml --locked
+cargo run --locked
 ```
 
-The UI is a separate crate (`ui/`) that links the same `diskseek` library as
-the CLI. It depends on `gpui-kit` 0.12.0.
+Windows uses `diskseek.exe` for both the window and the command line. They share one service and one SQLite index.
 
 ## Building from source
 
@@ -149,7 +143,6 @@ the CLI. It depends on `gpui-kit` 0.12.0.
 
 ```powershell
 cargo build --release --locked
-cargo build --release --locked --manifest-path .\ui\Cargo.toml
 cargo test --release --locked
 ```
 
@@ -181,8 +174,9 @@ src/
   index/      in-memory index, snapshot, on-disk index
   platform/   Windows / macOS / Linux specific code
   serve/      resident service and the disk-index preview
-  main.rs     CLI
-ui/           Windows desktop app
+  main.rs     executable entry point
+  cli.rs      command-line actions
+  ui/         Windows desktop window and assets
 docs/         build guide and interface notes
 ```
 

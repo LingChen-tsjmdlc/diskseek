@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 pub(crate) fn stream_stat(path: &str, is_dir: bool) -> Option<(u64,i64)> { stat_path(path, is_dir).ok() }
 
 /// On Windows ReadDir already carries NTFS metadata. Keep only one directory's
-/// lookups, with a byte cap; if it is too large, query individual entries.
+/// lookups, with a byte cap. Entries past the cap can be queried individually.
 pub(crate) fn bounded_directory_attributes(parent: &str) -> HashMap<String,(bool,u64,i64)> {
     let path = crate::reconcile::directory_path(parent);
     let Ok(dir)=std::fs::read_dir(path) else { return HashMap::new(); };
@@ -22,7 +22,7 @@ pub(crate) fn bounded_directory_attributes(parent: &str) -> HashMap<String,(bool
     for item in dir.flatten() {
         let Ok(name)=item.file_name().into_string() else { continue; };
         bytes+=64+name.capacity();
-        if bytes>512*1024 { return HashMap::new(); }
+        if bytes>512*1024 { break; }
         let Ok(meta)=item.metadata() else { continue; };
         if meta.file_attributes() & 0x400 != 0 { continue; }
         out.insert(name,(meta.is_dir(),if meta.is_dir(){0}else{meta.file_size()},filetime_to_unix(meta.last_write_time())));

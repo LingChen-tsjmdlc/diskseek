@@ -1,5 +1,7 @@
 mod stat;
+mod layout;
 pub(crate) use stat::*;
+pub(crate) use layout::{FileLayout, stream_file_layout};
 use crate::error::{AppError, Result};
 use crate::index::{Entry, Index};
 use crate::progress::{self, Progress};
@@ -167,6 +169,13 @@ pub(crate) fn read_mft(h: Handle, progress: Option<&Progress>, base: u64, weight
 /// 枚举记录并回调编号、父编号、名字与类型。
 pub(crate) fn enumerate_mft(h: Handle, progress: Option<&Progress>, base: u64, weight: u64,
                  mut emit: impl FnMut(u64,u64,String,bool) -> Result<()>) -> Result<()> {
+    enumerate_records(h, progress, base, weight, |frn, parent, name, attrs, _| {
+        emit(frn, parent, name, attrs & FILE_ATTRIBUTE_DIRECTORY != 0)
+    })
+}
+
+fn enumerate_records(h: Handle, progress: Option<&Progress>, base: u64, weight: u64,
+                 mut emit: impl FnMut(u64,u64,String,u32,u64) -> Result<()>) -> Result<()> {
     let mut journal = vec![0u8; 56];
     ioctl(h, FSCTL_QUERY_USN_JOURNAL, &mut [], &mut journal, false)?;
     let high_usn = i64::MAX;
@@ -194,11 +203,12 @@ pub(crate) fn enumerate_mft(h: Handle, progress: Option<&Progress>, base: u64, w
             let name_len = u16_at(&buf, off + 56) as usize;
             let name_off = u16_at(&buf, off + 58) as usize;
             if name_off + name_len <= len {
-                let units: Vec<u16> = buf[off + name_off..off + name_off + name_len]
+                let units = buf[off + name_off..off + name_off + name_len]
                     .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                emit(frn, parent, String::from_utf16_lossy(&units), attrs & FILE_ATTRIBUTE_DIRECTORY != 0)?;
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]));
+                let mut name = String::with_capacity(name_len / 2);
+                name.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+                emit(frn, parent, name, attrs, u64_at(&buf, off + 24))?;
             }
             seen += 1;
             off += len;
@@ -221,10 +231,10 @@ pub(crate) fn enumerate_mft(h: Handle, progress: Option<&Progress>, base: u64, w
 /// 流式枚举一个卷的主文件表记录。
 /// # Errors
 /// 卷打不开或记录读取失败时返回错误。
-pub(crate) fn stream_records(letter: &str, mut emit: impl FnMut(u64,u64,String,bool) -> Result<()>) -> Result<()> {
+pub(crate) fn stream_records(letter: &str, emit: impl FnMut(u64,u64,String,u32,u64) -> Result<()>) -> Result<()> {
     if !is_ntfs(letter) { return Err(AppError::new("PERMISSION_DENIED", format!("{letter}: 不是 NTFS"))); }
     let h = open_volume(letter)?;
-    let out = enumerate_mft(h, None, 0, 0, &mut emit);
+    let out = enumerate_records(h, None, 0, 0, emit);
     unsafe { CloseHandle(h); }
     out
 }

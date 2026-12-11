@@ -11,6 +11,8 @@ const PHASE_SAVE: u64 = 500;
 
 pub struct Progress {
     done: AtomicU64,
+    processed: AtomicU64,
+    determinate: AtomicBool,
     stage: RwLock<String>,
     active: AtomicBool,
     started_at: AtomicI64,
@@ -22,6 +24,8 @@ impl Progress {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             done: AtomicU64::new(0),
+            processed: AtomicU64::new(0),
+            determinate: AtomicBool::new(true),
             stage: RwLock::new("准备中".into()),
             active: AtomicBool::new(false),
             started_at: AtomicI64::new(0),
@@ -32,6 +36,7 @@ impl Progress {
     /// 以指定阶段名启动一次进度。
     pub fn start(&self, stage: &str) {
         self.done.store(0, Ordering::Relaxed);
+        self.determinate.store(true, Ordering::Relaxed);
         self.set_stage(stage);
         self.started_at.store(now(), Ordering::Relaxed);
         self.finished_at.store(0, Ordering::Relaxed);
@@ -43,6 +48,28 @@ impl Progress {
         if let Ok(mut g) = self.stage.write() {
             *g = stage.to_string();
         }
+        self.set_processed(0);
+    }
+
+    /// 在总量未知的阶段显示活动状态和已处理数量。
+    pub fn set_indeterminate(&self, stage: &str) {
+        self.set_stage(stage);
+        self.determinate.store(false, Ordering::Relaxed);
+    }
+
+    /// 更新当前阶段实际处理的条目数。
+    pub fn set_processed(&self, count: u64) {
+        self.processed.store(count, Ordering::Relaxed);
+    }
+
+    /// 读取当前阶段已处理的条目数。
+    pub fn processed(&self) -> u64 {
+        self.processed.load(Ordering::Relaxed)
+    }
+
+    /// 当前阶段是否有可计算的百分比。
+    pub fn determinate(&self) -> bool {
+        self.determinate.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -57,11 +84,12 @@ impl Progress {
     /// 把进度设为指定万分点。
     pub fn set_points(&self, points: u64) {
         self.done.store(points.min(FULL), Ordering::Relaxed);
+        self.determinate.store(true, Ordering::Relaxed);
     }
 
     /// 标记完成并把进度置满。
     pub fn finish(&self) {
-        self.done.store(FULL, Ordering::Relaxed);
+        self.set_points(FULL);
         self.set_stage("完成");
         self.finished_at.store(now(), Ordering::Relaxed);
         self.active.store(false, Ordering::Relaxed);
@@ -105,6 +133,9 @@ impl Progress {
 
     /// 渲染成一行给人看的进度条，百分比固定两位小数。
     pub fn render(&self) -> String {
+        if !self.determinate() {
+            return format!("{} · 已处理 {} 项 · 已用 {} 秒", self.stage(), self.processed(), self.elapsed_secs());
+        }
         const WIDTH: usize = 24;
         let pct = self.percent();
         let filled = ((pct / 100.0 * WIDTH as f64).round() as usize).min(WIDTH);
@@ -146,6 +177,24 @@ mod tests {
         p.finish();
         assert_eq!(format!("{:.2}", p.percent()), "100.00");
         assert!(!p.active());
+    }
+
+    #[test]
+    /// 未知总量使用实际计数，已知总量恢复百分比。
+    fn unknown_total_uses_completed_items() {
+        let p = Progress::new();
+        p.start("准备");
+        p.set_points(2_500);
+        p.set_indeterminate("扫描目录");
+        p.set_processed(1024);
+        assert!(!p.determinate());
+        assert!(p.render().contains("已处理 1024 项"));
+        assert!(!p.render().contains('%'));
+        p.set_stage("写入 SQLite");
+        p.set_points(7_500);
+        assert!(p.determinate());
+        assert_eq!(p.processed(), 0);
+        assert_eq!(p.percent(), 75.0);
     }
 
     #[test]

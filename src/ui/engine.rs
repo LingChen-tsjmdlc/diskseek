@@ -1,7 +1,5 @@
-use crate::{
-    client::{Client, Failure, Status},
-    config,
-};
+use super::client::{Client, Failure, Status};
+use diskseek::{config, ipc, serve};
 use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -123,69 +121,17 @@ fn spawn(client: &Client) -> Result<Child, Failure> {
 }
 
 #[cfg(windows)]
-/// 按平台启动正式服务或磁盘索引预览。
-fn start_backend(mut cfg: config::Config) -> diskseek::error::Result<String> {
-    cfg.socket_path = "diskseek-preview-ui".into();
-    let home = diskseek::data::expand("~/.diskseek/disk-index")?;
-    diskseek::serve::start_disk_preview(cfg, std::path::PathBuf::from(home))
-}
-
-#[cfg(not(windows))]
-/// 按平台启动正式服务或磁盘索引预览。
-fn start_backend(cfg: config::Config) -> diskseek::error::Result<String> {
-    diskseek::serve::start(cfg)
-}
-
 /// 以后台进程模式运行索引服务。
 /// # Errors
 /// 索引进程启动或连接失败时转成界面失败。
 pub fn run_worker(path: Option<&str>) -> diskseek::error::Result<()> {
     let mut cfg = config::load(path)?;
-    if cfg.roots.is_empty() {
-        cfg.roots = default_roots();
-    }
     cfg.progress = false;
-    let socket = {
-        #[cfg(windows)]
-        { "diskseek-preview-ui".to_string() }
-        #[cfg(not(windows))]
-        { cfg.socket_path.clone() }
-    };
-    match start_backend(cfg) {
-        Err(error) if error.code == "PERMISSION_DENIED" => {
-            if diskseek::ipc::client(&socket).is_ok() {
-                std::process::exit(75);
-            }
-            Err(error)
-        }
+    let socket = cfg.socket_path.clone();
+    match serve::start(cfg) {
+        Err(_) if ipc::client(&socket).is_ok() => std::process::exit(75),
         result => result.map(|_| ()),
     }
-}
-
-#[cfg(windows)]
-/// 枚举本机固定磁盘作为默认索引根。
-fn default_roots() -> Vec<String> {
-    unsafe extern "system" {
-        /// 读取逻辑驱动器位图。
-        fn GetLogicalDrives() -> u32;
-        fn GetDriveTypeW(root: *const u16) -> u32;
-    }
-    let drives = unsafe { GetLogicalDrives() };
-    let roots: Vec<_> = (0..26)
-        .filter_map(|i| {
-            let drive = b'A' + i;
-            let path = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
-            (drives & (1 << i) != 0 && unsafe { GetDriveTypeW(path.as_ptr()) } == 3)
-                .then(|| format!("{}:/", char::from(drive)))
-        })
-        .collect();
-    roots
-}
-
-#[cfg(not(windows))]
-/// 枚举本机固定磁盘作为默认索引根。
-fn default_roots() -> Vec<String> {
-    diskseek::data::expand("~").into_iter().collect()
 }
 
 #[cfg(test)]

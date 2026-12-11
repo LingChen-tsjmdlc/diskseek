@@ -41,22 +41,47 @@ pub struct Shared {
     pub(crate) event_overflows: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) completed_reconciles: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) record_lock: Arc<Mutex<()>>,
-    #[cfg(windows)]
     pub(crate) disk: Option<Arc<DiskWorker>>,
 }
 
-#[cfg(windows)]
 pub(crate) struct DiskWorker {
     pub(crate) home: std::path::PathBuf,
     pub(crate) generations: RwLock<std::collections::BTreeMap<String, std::path::PathBuf>>,
     pub(crate) writes: Mutex<()>,
     pub(crate) queries: Mutex<()>,
+    #[cfg(windows)]
+    pub(crate) foreground_queries: std::sync::atomic::AtomicUsize,
     pub(crate) total: AtomicU64,
     pub(crate) revisions: AtomicU64,
+    _lock: std::fs::File,
 }
 
-#[cfg(windows)]
 impl DiskWorker {
+    /// 持有索引目录的独占锁，直到最后一个工作线程退出。
+    pub(crate) fn new(home: std::path::PathBuf, lock: std::fs::File) -> Self {
+        Self {
+            home,
+            generations: Default::default(),
+            writes: Default::default(),
+            queries: Default::default(),
+            #[cfg(windows)]
+            foreground_queries: Default::default(),
+            total: Default::default(),
+            revisions: Default::default(),
+            _lock: lock,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_query(&self) -> impl Drop + '_ {
+        struct Active<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Release); }
+        }
+        self.foreground_queries.fetch_add(1, Ordering::Release);
+        Active(&self.foreground_queries)
+    }
+
     /// 生成一个新的索引代号目录。
     pub(crate) fn allocate(&self) -> std::path::PathBuf {
         static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -70,9 +95,13 @@ impl DiskWorker {
     }
     /// 按各分卷真实可见数刷新对象总数。
     pub(crate) fn refresh_count(&self) -> Result<()> {
-        let mut count=0;
-        for path in self.active()?.values() {count+=index::disk::DiskIndex::open(path)?.visible_count()?;}
-        self.total.store(count,Ordering::Relaxed);
+        let active = self.generations.read()
+            .map_err(|_| AppError::new("DISK_INDEX", "磁盘索引不可用"))?;
+        let mut count = 0;
+        for path in active.values() {
+            count += index::disk::DiskIndex::open(path)?.visible_count()?;
+        }
+        self.total.store(count, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -91,7 +120,6 @@ pub(crate) fn set_state(s: &Shared, v: &str) {
 // 对账开始时记下流水位置；换表前把这段时间里的变化补回新索引，避免刚进索引的文件被冲掉。
 /// 标记需要对账并取消追平标记。
 pub(crate) fn request_reconcile(s: &Shared) {
-    #[cfg(windows)]
     if let Some(disk)=&s.disk {disk.revisions.fetch_add(1,Ordering::AcqRel);}
     s.need_rescan.store(true, Ordering::Release);
     s.fresh.store(false, Ordering::Release);

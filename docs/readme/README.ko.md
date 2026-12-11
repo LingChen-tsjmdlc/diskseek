@@ -22,7 +22,7 @@ diskseek search --text readme
 
 ## 빠른 시작
 
-Windows에서는 `diskseek-ui.exe`를 더블 클릭하세요. 실행 중인 색인 서비스가 있으면 재사용하고, 없으면 백그라운드로 시작합니다. 첫 색인을 만드는 동안에도 검색어를 입력할 수 있고, 완료되면 결과가 표시됩니다. 창은 Windows 밝기/어두움 테마를 따라가며 재시작이 필요 없습니다. 창을 닫아도 서비스는 계속 실행됩니다.
+Windows에서는 `diskseek.exe`를 더블 클릭하세요. 실행 중인 색인 서비스가 있으면 재사용하고, 없으면 백그라운드로 시작합니다. 첫 색인을 만드는 동안에도 검색어를 입력할 수 있고, 완료되면 결과가 표시됩니다. 창은 Windows 밝기/어두움 테마를 따라가며 재시작이 필요 없습니다. 창을 닫아도 서비스는 계속 실행됩니다.
 
 터미널에서는:
 
@@ -32,21 +32,19 @@ diskseek serve
 diskseek search --text readme
 ```
 
-`build`가 첫 색인을 쓰고, `serve`가 최신 상태를 유지하며 응답하고, `search`가 실행 중인 서비스에 연결합니다. 서비스가 없으면 `search`는 오래된 결과를 조용히 주지 않고 `SERVICE_NOT_RUNNING`을 반환합니다.
+`build`는 SQLite 색인을 만들거나 갱신하고, `serve`는 색인을 유지하며, `search`는 실행 중인 서비스에 연결합니다.
 
 ## 일곱 가지 동작
 
 | 동작       | 하는 일                            |
 | ---------- | ---------------------------------- |
-| `build`    | 루트를 훑어 색인 스냅샷 생성       |
+| `build`    | SQLite 색인 생성 또는 갱신 |
 | `serve`    | 상주하며 변경 감시 및 응답         |
 | `search`   | 한 번 검색                         |
 | `status`   | 상태, 진행률, 개수, 수집 방식 보고 |
 | `rescan`   | 재대조 요청                        |
 | `shutdown` | 상주 서비스 중지                   |
 | `bench`    | 반복 검색 시간 측정                |
-
-Windows 전용 **실험** 명령이 두 개 더 있습니다. `index-lab`은 디스크 기반 SQLite 색인을 만들거나 살펴보고, `serve-disk-preview`는 이를 쓰는 별도 서비스를 시작합니다. 전용 소켓과 데이터 디렉터리를 쓰며 기본 서비스를 대체하지 않습니다.
 
 ## 설정
 
@@ -65,7 +63,7 @@ reconcile_interval_secs = 300
 | ------------------------- | ------------------------------------ | --------------------------------------- |
 | `roots`                   | 비어 있음(Windows: 로컬 고정 디스크) | 색인할 디렉터리                         |
 | `excludes`                | `**/.git/**`, `**/node_modules/**`   | 건너뛸 패턴                             |
-| `snapshot_path`           | `~/.diskseek/index/index.snap`       | A/B 슬롯이 있는 스냅샷                  |
+| `paths.disk_index` | `~/.diskseek/disk-index` | 현재 SQLite 색인 디렉터리 |
 | `socket_path`             | `~/.diskseek/diskseek.sock`          | UI·CLI·서비스 사이 로컬 채널            |
 | `service_record_path`     | `~/.diskseek/changes.log`            | 스냅샷 밖 변경 기록                     |
 | `state_dir`               | `~/.diskseek/state`                  | 작업 상태                               |
@@ -83,9 +81,9 @@ reconcile_interval_secs = 300
 
 첫 스캔은 Windows의 **마스터 파일 테이블**(NTFS 볼륨이 이미 관리하는 이름 목록)을 우선합니다. 속성은 디렉터리별로 묶어 읽고, 디렉터리 읽기는 계층별로 병렬 처리합니다. 이 방식이 안 되는 볼륨만 디렉터리 순회로 넘어갑니다.
 
-이후 NTFS 볼륨마다 **변경 저널**을 가집니다. 저널이 온전하면 변경분만 재생하고, 끊기거나 디스크가 바뀌거나 판단할 수 없는 변경이 있으면 해당 볼륨의 루트만 다시 스캔합니다. 저널 위치는 색인과 같은 스냅샷에 저장됩니다. macOS는 파일 시스템 이벤트, Linux는 마운트 지점 감시를 씁니다. `status`의 `collector_mode`와 `degraded_reason`이 실제 방식과 저하 여부를 알려 줍니다.
+이후 NTFS 볼륨마다 **변경 저널**을 가집니다. 저널이 온전하면 변경분만 재생하고, 끊기거나 디스크가 바뀌거나 판단할 수 없는 변경이 있으면 해당 볼륨의 루트만 다시 스캔합니다. 저널 위치는 SQLite 색인에 저장됩니다. macOS는 파일 시스템 이벤트, Linux는 마운트 지점 감시를 씁니다. `status`의 `collector_mode`와 `degraded_reason`이 실제 방식과 저하 여부를 알려 줍니다.
 
-Windows에서 `highestAvailable`을 요청합니다. 권한이 충분하면 마스터 파일 테이블을 읽고, 표준 사용자는 디렉터리 순회로 내려갑니다. `status`의 `elevated`는 실제 권한 상태를 보고합니다.
+권한이 충분하면 Windows 마스터 파일 테이블과 USN 저널을 읽을 수 있습니다. 표준 사용자는 디렉터리 순회로 색인을 만들 수 있습니다. `status.elevated`는 실제 서비스 권한입니다.
 
 ## 상태와 오류
 
@@ -108,10 +106,10 @@ Windows에서 `highestAvailable`을 요청합니다. 권한이 충분하면 마�
 소스에서 실행:
 
 ```powershell
-cargo run --manifest-path .\ui\Cargo.toml --locked
+cargo run --locked
 ```
 
-UI는 별도 `ui/` crate이며 CLI와 같은 `diskseek` 라이브러리에 연결됩니다. `gpui-kit` 0.12.0에 의존합니다.
+Windows에서는 창과 명령줄이 같은 `diskseek.exe`를 사용하며 서비스와 SQLite 색인을 공유합니다.
 
 ## 소스에서 빌드
 
@@ -123,7 +121,6 @@ UI는 별도 `ui/` crate이며 CLI와 같은 `diskseek` 라이브러리에 연�
 
 ```powershell
 cargo build --release --locked
-cargo build --release --locked --manifest-path .\ui\Cargo.toml
 cargo test --release --locked
 ```
 
@@ -151,7 +148,7 @@ src/
   platform/   Windows / macOS / Linux 전용 코드
   serve/      상주 서비스와 디스크 색인 미리보기
   main.rs     CLI
-ui/           Windows 데스크톱 앱
+  ui/           Windows 데스크톱 앱
 docs/         빌드 가이드와 인터페이스 설명
 ```
 

@@ -62,7 +62,6 @@ pub(crate) fn save_live_checkpoint(s: &Shared, cfg: &Config, extra: bool, checkp
 /// # Errors
 /// 对账或快照保存失败时返回对应错误码。
 pub(crate) fn do_reconcile(s: &Shared) -> Result<()> {
-    #[cfg(windows)]
     if s.disk.is_some() { return reconcile_disk(s, false); }
     let _scan = s.scan_lock.lock().map_err(|_| AppError::new("INTERNAL", "对账锁不可用"))?;
     // Keep strict search stale until an entire repair has been published.
@@ -388,10 +387,8 @@ pub(crate) fn prepare_windows_catchup(cfg: &Config, progress: &crate::progress::
     (outcome, checkpoint, complete, combined)
 }
 
-#[cfg(windows)]
 /// 启动时装载快照、初始化监听并追平变更。
 pub(crate) fn load_startup(s: Shared, cfg: Config) {
-    #[cfg(windows)]
     if s.disk.is_some() { return load_disk(s,cfg); }
     let started = std::time::Instant::now();
     let Ok(startup_lock) = s.scan_lock.lock() else { return; };

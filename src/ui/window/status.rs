@@ -1,6 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::{
+use crate::ui::{
     appearance,
     client::{Client, Failure, Kind, Page, Row, Status},
     engine::{Connection, Engine},
@@ -244,11 +244,11 @@ impl SearchWindow {
             }
             .into();
         };
+        if let Some(progress) = &status.progress {
+            return format!("{} · 累计 {} 秒", progress.stage, progress.elapsed_secs);
+        }
         match status.state.as_str() {
-            "building" => status
-                .progress
-                .as_ref()
-                .map_or_else(|| "正在建立索引".into(), |(stage, _)| stage.clone()),
+            "building" => "正在建立索引".into(),
             "catching_up" => "正在更新 · 使用旧索引（对象数暂不刷新）".into(),
             "failed" => "索引建立失败".into(),
             _ if self.result_fresh == Some(false) => "结果待更新".into(),
@@ -257,7 +257,6 @@ impl SearchWindow {
                 .clone()
                 .unwrap_or_else(|| "索引部分不可用".into()),
             _ if self.busy || self.pending => "正在搜索".into(),
-            _ if status.progress.is_some() => status.progress.as_ref().unwrap().0.clone(),
             _ if status.fresh => "索引已追平".into(),
             _ => "索引尚未追平".into(),
         }

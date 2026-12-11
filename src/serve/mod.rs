@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use disk::start;
+pub use disk::{build_disk, start};
 #[cfg(windows)]
 pub use disk::start_disk_preview;
 pub(crate) use state::*;
@@ -39,12 +39,12 @@ fn parent_of(path: &str) -> String {
 }
 
 
-/// 启动常驻服务，按需接入磁盘预览索引。
-fn start_impl(cfg: Config, #[cfg_attr(not(windows),allow(unused_variables))] disk_home: Option<std::path::PathBuf>) -> Result<String> {
-    if cfg.roots.is_empty() {
-        return Err(AppError::new("INVALID_ARGUMENT", "serve 要 --root 指定要索引的目录"));
-    }
-    let shared = Shared {
+/// 创建供常驻服务或一次性建索引使用的共享状态。
+fn shared_state(
+    cfg: &Config,
+    disk: Option<(std::path::PathBuf, std::fs::File)>,
+) -> Shared {
+    Shared {
         index: Arc::new(RwLock::new(Index { entries: Vec::new() })),
         cfg: Arc::new(RwLock::new(cfg.clone())),
         fresh: Arc::new(AtomicBool::new(false)),
@@ -67,19 +67,23 @@ fn start_impl(cfg: Config, #[cfg_attr(not(windows),allow(unused_variables))] dis
         snapshot_extra_fields: Arc::new(AtomicBool::new(false)),
         event_overflows: Default::default(), completed_reconciles: Default::default(),
         record_lock: Default::default(),
-        #[cfg(windows)]
-        disk: disk_home.map(|home| Arc::new(DiskWorker {home,generations:Default::default(),writes:Default::default(),queries:Default::default(),total:Default::default(),revisions:Default::default()})),
-    };
-    let mut listener = ipc::server(&cfg.socket_path)?;
-    // 常驻模式下也在终端显示扫盘进度，不然用户不知道后台扫到哪了。
-    if cfg.progress {
+        disk: disk.map(|(home, lock)| Arc::new(DiskWorker::new(home, lock))),
+    }
+}
+
+
+/// 按需在标准错误报告当前索引进度。
+fn report_progress(enabled: bool, shared: &Shared) -> Option<std::thread::JoinHandle<()>> {
+    enabled.then(|| {
         let shown = shared.clone();
         thread::spawn(move || {
             let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
             let mut last = String::new();
             while !shown.stop.load(Ordering::Relaxed) {
                 if shown.progress.active() {
-                    let key = format!("{:.2}|{}", shown.progress.percent(), shown.progress.stage());
+                    let elapsed = shown.progress.elapsed_secs();
+                    let key = format!("{:.2}|{}|{}|{}", shown.progress.percent(), shown.progress.stage(),
+                        shown.progress.processed(), if tty { elapsed } else { elapsed / 5 });
                     if key != last {
                         if tty {
                             eprint!("\r扫描进度 {}", shown.progress.render());
@@ -94,8 +98,22 @@ fn start_impl(cfg: Config, #[cfg_attr(not(windows),allow(unused_variables))] dis
             if tty && !last.is_empty() {
                 eprintln!("\r扫描进度 {}", shown.progress.render());
             }
-        });
+        })
+    })
+}
+
+/// 启动常驻服务并监听请求。
+fn start_impl(
+    cfg: Config,
+    disk: Option<(std::path::PathBuf, std::fs::File)>,
+) -> Result<String> {
+    if cfg.roots.is_empty() {
+        return Err(AppError::new("INVALID_ARGUMENT", "serve 要 --root 指定要索引的目录"));
     }
+    let shared = shared_state(&cfg, disk);
+    let mut listener = ipc::server(&cfg.socket_path)?;
+    // 常驻模式下也在终端显示扫盘进度，不然用户不知道后台扫到哪了。
+    let _reporter = report_progress(cfg.progress, &shared);
     let loader = shared.clone();
     let load_cfg = cfg.clone();
     thread::spawn(move || load_startup(loader, load_cfg));

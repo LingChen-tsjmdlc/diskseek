@@ -22,31 +22,31 @@ diskseek search --text readme
 
 ## 快速开始
 
-Windows 上双击 `diskseek-ui.exe`。它会复用已有的索引服务，否则在后台启动一个。第一次建索引时可以先输入关键词，建完自动出结果。窗口跟随 Windows 亮暗主题，切换后不用重启；关掉窗口不会关掉索引服务。
+Windows 上双击 `diskseek.exe`。它会复用已有的索引服务，否则在后台启动一个。第一次建索引时可以先输入关键词，建完自动出结果。窗口跟随 Windows 亮暗主题，切换后不用重启；关掉窗口不会关掉索引服务。
 
 也可以用命令行：
 
 ```powershell
 diskseek build --root C:/
-diskseek serve
+diskseek serve --root C:/
 diskseek search --text readme
 ```
 
-`build` 写出第一份索引，`serve` 一边保鲜一边回答问题，`search` 连上运行中的服务。服务没起来时，`search` 会明确报 `SERVICE_NOT_RUNNING`，不会静默返回旧结果。
+`build` 建立或更新 SQLite 索引，`serve` 维护索引并回答查询，`search` 连接运行中的服务。
+
+Linux 和 macOS 也使用 SQLite。可在配置文件中指定索引范围，或给 `build` 和 `serve` 传入 `--root`。
 
 ## 七个动作
 
 | 动作       | 干什么                           |
 | ---------- | -------------------------------- |
-| `build`    | 把根目录整个走一遍，写出索引快照 |
+| `build`    | 建立或更新 SQLite 索引 |
 | `serve`    | 一直开着，盯磁盘变化并回答查询   |
 | `search`   | 查一次                           |
 | `status`   | 看状态、进度、对象数和采集方式   |
 | `rescan`   | 请求一次重新对账                 |
 | `shutdown` | 停掉常驻服务                     |
 | `bench`    | 反复查询计时                     |
-
-另有两条 Windows **实验**命令：`index-lab` 建或查一份磁盘上的 SQLite 索引，`serve-disk-preview` 启动使用它的独立服务。两者用自己的通道和数据目录，不替换默认服务。
 
 ## 怎么设置
 
@@ -65,9 +65,10 @@ reconcile_interval_secs = 300
 | ------------------------- | ---------------------------------- | -------------------------------- |
 | `roots`                   | 空（Windows 上是本机固定磁盘）     | 要索引的目录                     |
 | `excludes`                | `**/.git/**`、`**/node_modules/**` | 跳过的路径规则                   |
-| `snapshot_path`           | `~/.diskseek/index/index.snap`     | 索引快照，带 A/B 两个槽位        |
-| `socket_path`             | `~/.diskseek/diskseek.sock`        | 界面、命令行与服务之间的本地通道 |
-| `service_record_path`     | `~/.diskseek/changes.log`          | 快照之外的变更流水               |
+| `paths.disk_index`        | `~/.diskseek/disk-index`           | 当前 SQLite 索引目录             |
+| `paths.snapshot`          | `~/.diskseek/index/index.snap`     | 旧版 A/B 快照导入路径             |
+| `paths.socket`            | Windows 命名管道或 `~/.diskseek/diskseek.sock` | 共享服务的本地通道 |
+| `paths.service_record`    | `~/.diskseek/changes.log`          | Linux 特权采集器的可选变更流水    |
 | `state_dir`               | `~/.diskseek/state`                | 运行状态目录                     |
 | `reconcile_interval_secs` | `300`                              | 后台对账间隔（秒）               |
 | `poll_interval_secs`      | `2`                                | 兜底采集器的轮询间隔             |
@@ -83,9 +84,9 @@ reconcile_interval_secs = 300
 
 首次扫描优先读 Windows 的**主文件表**（NTFS 卷自己维护的一份名字清单）。文件属性尽量按目录批量读，目录读取按层并发。哪个卷读不了主文件表，只有那个卷退回目录遍历。
 
-之后每个 NTFS 卷各有自己的**变更日志**。日志还齐的卷只补变化；日志断了、盘换了、或者判断不出哪些条目要改，就只重扫那个卷配置的目录。日志读到哪儿，跟索引存在同一份快照里。macOS 用文件系统事件，Linux 监听挂载点；`status` 里的 `collector_mode` 和 `degraded_reason` 会写明当前用哪种、有没有降级。
+之后每个 NTFS 卷各有自己的**变更日志**。日志还齐的卷只补变化；日志断了、盘换了、或者判断不出哪些条目要改，就只重扫那个卷配置的目录。日志位置随索引保存在 SQLite 中。macOS 用文件系统事件，Linux 监听挂载点；`status` 里的 `collector_mode` 和 `degraded_reason` 会写明当前用哪种、有没有降级。
 
-可执行文件在 Windows 上申请 `highestAvailable`：权限够就读主文件表，标准用户拿不到就退回目录遍历。`status` 的 `elevated` 显示实际权限状态。
+Windows 权限足够时可以读取 NTFS 主文件表和 USN 日志。标准用户可以用目录遍历建立索引。`status.elevated` 显示服务的实际权限。
 
 ## 状态与错误码
 
@@ -108,10 +109,10 @@ reconcile_interval_secs = 300
 从源码启动：
 
 ```powershell
-cargo run --manifest-path .\ui\Cargo.toml --locked
+cargo run --locked
 ```
 
-界面是独立的 `ui/` crate，和命令行链接同一个 `diskseek` 库，依赖 `gpui-kit` 0.12.0。
+Windows 的窗口和命令行都由 `diskseek.exe` 提供，共用一个后台服务和一套 SQLite 索引。
 
 ## 从源码构建
 
@@ -123,7 +124,6 @@ cargo run --manifest-path .\ui\Cargo.toml --locked
 
 ```powershell
 cargo build --release --locked
-cargo build --release --locked --manifest-path .\ui\Cargo.toml
 cargo test --release --locked
 ```
 
@@ -150,8 +150,9 @@ src/
   index/      内存索引、快照、磁盘索引
   platform/   Windows / macOS / Linux 平台代码
   serve/      常驻服务与磁盘索引预览
-  main.rs     命令行
-ui/           Windows 桌面界面
+  main.rs     程序入口
+  cli.rs      命令行
+  ui/         Windows 桌面界面及资源
 docs/         构建指南与接口说明
 ```
 

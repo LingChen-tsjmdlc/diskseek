@@ -9,6 +9,8 @@ type Handle = *mut c_void;
 
 const FSCTL_QUERY_USN_JOURNAL: u32 = 0x000900f4;
 const FSCTL_READ_USN_JOURNAL: u32 = 0x000900bb;
+const FSCTL_GET_NTFS_FILE_RECORD: u32 = 0x00090068;
+const NTFS_RECORD_NUMBER: u64 = 0x0000_ffff_ffff_ffff;
 const REASON_MASK: u32 = 0xFFFFFFFF;
 const VOLUME_NAME_GUID: u32 = 1;
 const MAX_RECORDS: usize = 200_000;
@@ -129,23 +131,37 @@ pub fn group_roots(roots: &[String]) -> BTreeMap<Option<String>, Vec<String>> {
 struct FileId { size: u32, kind: u32, value: [u64; 2] }
 
 /// 按文件编号还原目录路径。
-fn directory_by_id(volume: Handle, volume_id: &str, drive: &str, id: u64) -> Option<String> {
+fn directory_by_id(volume: Handle, volume_id: &str, drive: &str, id: u64) -> std::result::Result<String, u32> {
     let id = FileId { size: size_of::<FileId>() as u32, kind: 0, value: [id, 0] };
     let h = unsafe { OpenFileById(volume, &id, 0x80, 7, std::ptr::null_mut(), 0x0220_0000) };
-    if h as isize == -1 { return None; }
+    if h as isize == -1 { return Err(unsafe { GetLastError() }); }
     let mut path = vec![0u16; 512];
     let mut n = unsafe { GetFinalPathNameByHandleW(h, path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID) };
     if n as usize >= path.len() {
         path.resize(n as usize + 1, 0);
         n = unsafe { GetFinalPathNameByHandleW(h, path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID) };
     }
+    let error = if n == 0 { unsafe { GetLastError() } } else { 0 };
     unsafe { CloseHandle(h); }
-    if n == 0 || n as usize >= path.len() { return None; }
-    let path = String::from_utf16(&path[..n as usize]).ok()?;
+    if n == 0 { return Err(error); }
+    if n as usize >= path.len() { return Err(122); }
+    let path = String::from_utf16(&path[..n as usize]).map_err(|_| 13_u32)?;
     let relative = path.strip_prefix(volume_id).or_else(|| {
         path.eq_ignore_ascii_case(volume_id.trim_end_matches('\\')).then_some("")
-    })?;
-    Some(disk_path(&format!("{drive}:/{relative}")))
+    }).ok_or(13_u32)?;
+    Ok(disk_path(&format!("{drive}:/{relative}")))
+}
+
+/// 通过 MFT 段号与序列号确认旧文件编号已失效。
+fn stale_file_reference(id: u64, response: &[u8]) -> bool {
+    // The control code returns the closest in-use record at or below the requested number.
+    // The record header supplies the sequence number needed to detect reused slots.
+    if response.len() < 36 || &response[12..16] != b"FILE" { return false; }
+    let number = u64_at(response, 0) & NTFS_RECORD_NUMBER;
+    let sequence = u64::from(u16_at(response, 28));
+    let in_use = u16_at(response, 34) & 1 != 0;
+    in_use && (number < (id & NTFS_RECORD_NUMBER)
+        || (number == (id & NTFS_RECORD_NUMBER) && sequence != id >> 48))
 }
 
 /// 判断目录是否落在索引根范围内。
@@ -220,6 +236,15 @@ pub fn current(drive: &str) -> Result<JournalPosition> {
     let id = volume_id(drive)?;
     let h = Volume(open_volume(&id)?);
     journal_head(h.0, id).map(|(head, _)| head)
+}
+
+/// 验证开始扫描时的断点仍能补齐扫描期间的变更。
+pub(crate) fn check_retained(drive: &str, baseline: &JournalPosition) -> Result<JournalPosition> {
+    let id = volume_id(drive)?;
+    let h = Volume(open_volume(&id)?);
+    let (head, first) = journal_head(h.0, id)?;
+    validate_position(baseline, &head, first)?;
+    Ok(head)
 }
 
 /// 捕获各卷当前日志位置作为基线。
@@ -320,7 +345,7 @@ fn replay_with_limits(volume: &str, roots: &[String], saved: &JournalPosition, p
     let known: HashMap<u64, (u64, &str)> = raw.iter()
         .map(|r| (r.frn, (r.parent, r.name.as_str())))
         .collect();
-    let mut cache: HashMap<u64, Option<String>> = HashMap::new();
+    let mut cache: HashMap<u64, std::result::Result<String, u32>> = HashMap::new();
     let mut cache_bytes = 0usize;
     let mut live = |id: u64| {
         if let Some(path) = cache.get(&id) { return path.clone(); }
@@ -338,31 +363,44 @@ fn replay_with_limits(volume: &str, roots: &[String], saved: &JournalPosition, p
     let mut out = Vec::new();
     let mut paths = ChangePaths::default();
     let mut unresolved = 0;
+    let mut stale = HashMap::new();
     for r in &raw {
         // NTFS metadata has no user-visible path. The normal filtering check
         // requires a parent path, so discard explicitly reserved names first.
         if r.name.starts_with('$') { continue; }
-        let dir=resolve_path(r.parent, &known, &mut live).or_else(||lookup(r.parent));
+        let dir=resolve_path(r.parent, &known, &mut |id| live(id).ok()).or_else(||lookup(r.parent));
         let dir=dir.or_else(|| {
             // A surviving file can identify its parent even if it cannot be opened by directory ID.
             if raw_limit==MAX_RAW_RECORDS || r.reason & (USN_REASON_FILE_DELETE|USN_REASON_RENAME_OLD_NAME)!=0 {return None;}
-            let path=live(r.frn)?;
+            let path=live(r.frn).ok()?;
             let (parent,name)=path.rsplit_once('/')?;
             (name==r.name).then(||parent.to_owned())
         });
         let Some(dir)=dir else {
-            // 非结构性记录只描述属性或内容变化，不会凭空新增/删除路径；
-            // 父目录已消失又无法按名定向核对时跳过，不该让整个卷重建。
             let structural = r.reason & (USN_REASON_FILE_CREATE|USN_REASON_RENAME_NEW_NAME) != 0;
-            if raw_limit<MAX_RAW_RECORDS && !structural {
+            let reconcile_by_name = raw_limit < MAX_RAW_RECORDS && (!structural || match live(r.frn) {
+                Err(5) => matches!(live(r.parent), Err(5)),
+                Err(2 | 3 | 87 | 1168) => *stale.entry(r.frn).or_insert_with(|| {
+                    let mut record = [0_u8; 16 * 1024];
+                    let number = (r.frn & NTFS_RECORD_NUMBER).to_le_bytes();
+                    ioctl(h, FSCTL_GET_NTFS_FILE_RECORD, &number, &mut record)
+                        .is_ok_and(|size| stale_file_reference(r.frn, &record[..size]))
+                }),
+                _ => false,
+            });
+            if reconcile_by_name {
+                // A vanished file ID or an unreadable entry has no path to add. Recheck any
+                // indexed paths with the same name, including entries indexed during the scan.
                 if let Some(candidates)=indexed(&r.name)? {
                     for path in candidates {
-                        if r.is_dir && r.reason & (USN_REASON_FILE_DELETE|USN_REASON_RENAME_OLD_NAME)!=0 && paths.trees.insert(path.clone()) {
+                        if r.is_dir && (structural || r.reason & (USN_REASON_FILE_DELETE|USN_REASON_RENAME_OLD_NAME)!=0) && paths.trees.insert(path.clone()) {
                             out.push(Change::RefreshTree(path.clone()));
                         }
                         if paths.dirs.insert(path.clone()) {out.push(Change::RefreshEntry(path));}
                     }
                     if out.len()>change_limit {return Err(rebuild("路径补查达到本批上限"));}
+                } else if structural {
+                    return Err(rebuild("同名路径过多，无法核对已失效的变更记录"));
                 }
                 continue;
             }
@@ -467,6 +505,21 @@ fn resolve_path(id: u64, known: &HashMap<u64, (u64, &str)>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mft_sequence_distinguishes_stale_references_from_live_files() {
+        let mut record = [0_u8; 36];
+        record[..8].copy_from_slice(&10_u64.to_le_bytes());
+        record[12..16].copy_from_slice(b"FILE");
+        record[28..30].copy_from_slice(&7_u16.to_le_bytes());
+        record[34..36].copy_from_slice(&1_u16.to_le_bytes());
+
+        assert!(!stale_file_reference((7 << 48) | 10, &record));
+        assert!(stale_file_reference((6 << 48) | 10, &record));
+        assert!(stale_file_reference((7 << 48) | 11, &record));
+        assert!(!stale_file_reference((7 << 48) | 9, &record));
+        assert!(!stale_file_reference((6 << 48) | 10, &record[..20]));
+    }
 
     #[test]
     /// 验证已删目录链可从记录还原。

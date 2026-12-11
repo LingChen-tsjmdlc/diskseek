@@ -7,57 +7,12 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null, null_mut};
 
-#[link(name = "winsqlite3")]
-unsafe extern "C" {
-    /// 打开 SQLite 数据库。
-    pub(crate) fn sqlite3_open_v2(
-        name: *const c_char,
-        db: *mut *mut c_void,
-        flags: c_int,
-        vfs: *const c_char,
-    ) -> c_int;
-    /// 关闭数据库连接。
-    pub(crate) fn sqlite3_close(db: *mut c_void) -> c_int;
-    pub(crate) fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
-    /// 执行一条或多条 SQL。
-    pub(crate) fn sqlite3_exec(
-        db: *mut c_void,
-        sql: *const c_char,
-        callback: *const c_void,
-        arg: *mut c_void,
-        err: *mut *mut c_char,
-    ) -> c_int;
-    /// 编译 SQL 为语句。
-    pub(crate) fn sqlite3_prepare_v2(
-        db: *mut c_void,
-        sql: *const c_char,
-        bytes: c_int,
-        stmt: *mut *mut c_void,
-        tail: *mut *const c_char,
-    ) -> c_int;
-    /// 推进语句到下一行。
-    pub(crate) fn sqlite3_step(stmt: *mut c_void) -> c_int;
-    pub(crate) fn sqlite3_reset(stmt: *mut c_void) -> c_int;
-    /// 释放语句对象。
-    pub(crate) fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
-    pub(crate) fn sqlite3_bind_int64(stmt: *mut c_void, pos: c_int, value: i64) -> c_int;
-    /// 绑定文本参数。
-    pub(crate) fn sqlite3_bind_text(
-        stmt: *mut c_void,
-        pos: c_int,
-        data: *const c_char,
-        bytes: c_int,
-        copy: isize,
-    ) -> c_int;
-    /// 读取文本列。
-    pub(crate) fn sqlite3_column_text(stmt: *mut c_void, col: c_int) -> *const u8;
-    pub(crate) fn sqlite3_column_bytes(stmt: *mut c_void, col: c_int) -> c_int;
-    /// 读取整数列。
-    pub(crate) fn sqlite3_column_int64(stmt: *mut c_void, col: c_int) -> i64;
-    pub(crate) fn sqlite3_last_insert_rowid(db: *mut c_void) -> i64;
-    /// 设置忙等待超时。
-    pub(crate) fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
-}
+use libsqlite3_sys::{
+    SQLITE_TRANSIENT, sqlite3, sqlite3_bind_blob, sqlite3_bind_int64, sqlite3_bind_text, sqlite3_busy_timeout,
+    sqlite3_close, sqlite3_column_blob, sqlite3_column_bytes, sqlite3_column_int64, sqlite3_column_text, sqlite3_errmsg,
+    sqlite3_exec, sqlite3_finalize, sqlite3_last_insert_rowid, sqlite3_open_v2,
+    sqlite3_prepare_v2, sqlite3_reset, sqlite3_step, sqlite3_stmt,
+};
 
 pub(crate) const ROW: i32 = 100;
 pub(crate) const DONE: i32 = 101;
@@ -80,7 +35,7 @@ pub(crate) fn str_c(value: &str) -> Result<CString> {
     CString::new(value).map_err(|_| err("路径或 SQL 包含无效字符"))
 }
 
-pub(crate) struct Db(NonNull<c_void>);
+pub(crate) struct Db(NonNull<sqlite3>);
 impl Drop for Db {
     /// 关闭数据库或释放语句句柄。
     fn drop(&mut self) {
@@ -134,7 +89,7 @@ impl Db {
             sqlite3_exec(
                 self.0.as_ptr(),
                 sql.as_ptr(),
-                null(),
+                None,
                 null_mut(),
                 null_mut(),
             )
@@ -171,7 +126,7 @@ impl Db {
 }
 pub(crate) struct Stmt<'a> {
     db: &'a Db,
-    ptr: NonNull<c_void>,
+    ptr: NonNull<sqlite3_stmt>,
 }
 impl Drop for Stmt<'_> {
     /// 关闭数据库或释放语句句柄。
@@ -182,6 +137,22 @@ impl Drop for Stmt<'_> {
     }
 }
 impl Stmt<'_> {
+    /// 把一块文件名数据绑定到 SQLite BLOB。
+    pub(crate) fn bind_blob(&mut self, pos: i32, value: &[u8]) -> Result<()> {
+        let len = i32::try_from(value.len()).map_err(|_| err("名字索引块过大"))?;
+        self.db.check(unsafe {
+            sqlite3_bind_blob(self.ptr.as_ptr(), pos, value.as_ptr().cast(), len, SQLITE_TRANSIENT())
+        })
+    }
+
+    /// 读取当前行的文件名块，借用期间保持语句处于该行。
+    pub(crate) fn blob(&self, col: i32) -> Result<&[u8]> {
+        let ptr = unsafe { sqlite3_column_blob(self.ptr.as_ptr(), col) };
+        if ptr.is_null() { return Err(err("名字索引块为空")); }
+        let len = unsafe { sqlite3_column_bytes(self.ptr.as_ptr(), col) } as usize;
+        Ok(unsafe { std::slice::from_raw_parts(ptr.cast(), len) })
+    }
+
     /// 绑定文本参数。
     /// # Errors
     /// SQLite 调用或参数绑定失败时返回 `DISK_INDEX`。
@@ -189,7 +160,7 @@ impl Stmt<'_> {
         let len = i32::try_from(value.len()).map_err(|_| err("字符串过长"))?;
         // SQLITE_TRANSIENT (-1): SQLite copies exactly len bytes before returning.
         self.db.check(unsafe {
-            sqlite3_bind_text(self.ptr.as_ptr(), pos, value.as_ptr().cast(), len, -1)
+            sqlite3_bind_text(self.ptr.as_ptr(), pos, value.as_ptr().cast(), len, SQLITE_TRANSIENT())
         })
     }
     /// 绑定整数参数。
@@ -334,53 +305,20 @@ pub(crate) fn build_index(
     directory: &Path,
     source: impl FnOnce(&Db, &mut dyn FnMut(Entry) -> Result<()>) -> Result<(i64, bool)>,
 ) -> Result<Import> {
-    crate::platform::security::Security::owner_and_system(true)
-        .and_then(|security| security.create_new_dir(directory))
-        .map_err(|e| err(format!("目标必须是一个不存在且能限制访问权限的目录：{e}")))?;
-    let file = directory.join("index.sqlite");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file)
-        .map_err(|e| err(e.to_string()))?;
-    crate::data::protect_file(&file.to_string_lossy())?;
+    let file = create_database(directory)?;
     let db = Db::open(&file, true)?;
     db.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE;")?;
     db.exec(SCHEMA)?;
     let mut writer = Writer::new(&db)?;
-    let names_file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(directory.join("names.bin"))
-        .map_err(io_err)?;
-    let mut names = BufWriter::with_capacity(1024 * 1024, names_file);
-    names.write_all(b"DSKNAME1").map_err(io_err)?;
+    let mut names = super::names::NameBlocks::new(&db)?;
     let (at, extra) = source(&db, &mut |entry| {
-        let len = u16::try_from(entry.name.len()).map_err(|_| err("文件名过长"))?;
-        // Save a folded copy only when the filename actually changes.
-        let lower = if entry.name.is_ascii() && !entry.name.bytes().any(|b| b.is_ascii_uppercase())
-        {
-            String::new()
-        } else {
-            entry.name.to_lowercase()
-        };
-        let lower = if lower == entry.name {
-            ""
-        } else {
-            lower.as_str()
-        };
-        let folded_len = u16::try_from(lower.len()).map_err(|_| err("文件名过长"))?;
-        names.write_all(&len.to_le_bytes()).map_err(io_err)?;
-        names.write_all(&folded_len.to_le_bytes()).map_err(io_err)?;
-        names.write_all(&[u8::from(entry.is_dir)]).map_err(io_err)?;
-        names.write_all(entry.name.as_bytes()).map_err(io_err)?;
-        names.write_all(lower.as_bytes()).map_err(io_err)?;
+        names.put(&entry.name, entry.is_dir)?;
         writer.put(entry)
     })?;
     let count = writer.count;
     drop(writer);
-    names.flush().map_err(io_err)?;
-    names.get_ref().sync_all().map_err(io_err)?;
+    names.flush()?;
+    drop(names);
     let mut meta = db.prepare("INSERT INTO metadata VALUES(1,?1,?2,?3)")?;
     meta.number(1, count as i64)?;
     meta.number(2, at)?;
@@ -389,5 +327,19 @@ pub(crate) fn build_index(
     drop(meta);
     db.exec("COMMIT;")?;
     Ok(Import { file, count })
+}
+
+/// 在仅当前用户可访问的新目录中创建空数据库文件。
+pub(crate) fn create_database(directory: &Path) -> Result<PathBuf> {
+    crate::data::create_index_dir(directory)
+        .map_err(|e| err(format!("目标必须是一个不存在且能限制访问权限的目录：{e}")))?;
+    let file = directory.join("index.sqlite");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .map_err(|e| err(e.to_string()))?;
+    crate::data::protect_file(&file.to_string_lossy())?;
+    Ok(file)
 }
 

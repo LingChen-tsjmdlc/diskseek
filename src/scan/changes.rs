@@ -198,6 +198,7 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    #[cfg(windows)]
     /// 合并两批准备好的更新。
     pub(crate) fn merge(&mut self, other: Self) {
         self.removes.extend(other.removes);
@@ -403,12 +404,11 @@ mod tests {
     }
 }
 
-#[cfg(windows)]
 /// 把原生事件转成逐文件核对的磁盘索引变更。
 // 磁盘索引按文件核对，不再整目录替换，避免大目录反复重扫。
 pub(crate) fn disk_event_changes(events:&[FsEvent]) -> Vec<Change> {
     events.iter().flat_map(|event| {
-        let norm=|p:&Path| platform::usn::disk_path(&p.to_string_lossy());
+        let norm=|p:&Path| platform::index_path(&p.to_string_lossy());
         match event {
             FsEvent::Renamed {from,to} => {
                 let (from,to)=(norm(from),norm(to));
